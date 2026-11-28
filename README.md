@@ -8,7 +8,7 @@ Ask the Origin – Remote Media Proxy serves missing media on a local or staging
 
 Requires WordPress 7.0+ and PHP 8.3+. Composer is not required to run the plugin. No plugin is needed on the source site.
 
-The source must use a different hostname and matching uploads paths relative to its site base. The plugin does not translate different single-site, Multisite or CDN upload layouts. Use HTTPS and trust the source.
+The source must use a different hostname and matching uploads paths relative to its site base. The plugin does not translate different single-site, Multisite or CDN upload layouts. Trust the source, and use HTTPS whenever Basic Auth is configured. HTTP sources are supported only without Basic Auth.
 
 The private cache requires writable storage outside known web roots in WordPress's temporary directory, respecting `WP_TEMP_DIR`. Cached files are fresh for five minutes, with no automatic cleanup. Remote responses and reusable cached remote files are limited to the current value of WordPress's `wp_max_upload_size()`; use this for images and modest-sized files rather than large video delivery.
 
@@ -18,7 +18,7 @@ PHP attachment readers and supported Timber resizing require `allow_url_fopen`; 
 
 1. Place the plugin in `wp-content/plugins/ask-the-origin-remote-media-proxy/` and activate it on the destination site. The proxy remains disabled.
 2. Review the routing requirements below and protect the destination site before enabling the proxy. Configure manual server routing if required.
-3. Under **Settings > Media**, set **Remote site URL** to the source site's base URL, enter any required HTTP Basic Auth credentials, enable the proxy and save.
+3. Under **Settings > Media**, set **Remote site URL** to the source site's base URL. Use an HTTPS URL if you enter HTTP Basic Auth credentials, then enable the proxy and save.
 4. Resolve any routing warning and check a page with missing media.
 
 Protect the destination site separately: source authentication does not restrict its visitors. The plugin does not sanitize SVG content if SVG uploads are enabled.
@@ -62,6 +62,8 @@ define('ASK_THE_ORIGIN_PASSWORD', 'example-password');
 ```
 
 Use a boolean for `ENABLED` and strings for the other values. Defined `false` and empty strings are intentional overrides. Constant-controlled fields are disabled in Media settings; their previously saved values remain available if the constants are removed. Code-supplied passwords are not saved or displayed.
+
+A nonempty effective username enables Basic Auth and therefore requires an HTTPS source URL. An HTTP configuration with a nonempty username is unusable and no remote request is made. HTTP remains available when the username is empty; a password alone does not send an Authorization header.
 
 Configuration is applied in this order: saved settings, constants, then the `ask_the_origin_options` filter. The filter can override both saved settings and constants:
 

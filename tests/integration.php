@@ -22,8 +22,11 @@ use AskTheOrigin\Media\TemporaryFile;
 use AskTheOrigin\Media\MediaFile;
 use AskTheOrigin\Compatibility\Timber as Adapter;
 use AskTheOrigin\Compatibility\WordPress;
+use AskTheOrigin\Features\OptionsMedia;
+use AskTheOrigin\Helpers\PasswordEncryption;
 
 require __DIR__ . '/fixtures.php';
+require_once ABSPATH . 'wp-admin/includes/template.php';
 
 $testFailure = null;
 try {
@@ -295,6 +298,262 @@ try {
     $calls = [];
     $stagedSizes = [];
 
+    $options = [
+        'enabled' => true,
+        'url' => 'https://ato-source.example',
+        'username' => 'secure-user',
+        'password' => 'secure-password',
+    ];
+    $secureMetadata = freshAto()->statUpload('auth-secure.png');
+    $secureCall = $calls[array_key_last($calls)];
+    verifyAto(
+        $secureMetadata['size'] === strlen($png)
+        && ($secureCall[3]['headers']['Authorization'] ?? '')
+            === 'Basic ' . base64_encode('secure-user:secure-password'),
+        'HTTPS Basic Auth sends the expected Authorization header'
+    );
+    verifyAto(
+        $secureCall[3]['redirection'] === 0 && $secureCall[3]['sslverify'] === true
+        && !str_contains($secureCall[4], 'secure-user') && !str_contains($secureCall[4], 'secure-password'),
+        'authenticated requests retain zero redirects and TLS verification without credentials in the URL'
+    );
+
+    $options['password'] = '';
+    $usernameOnlyMetadata = freshAto()->statUpload('auth-username-only.png');
+    $usernameOnlyCall = $calls[array_key_last($calls)];
+    verifyAto(
+        $usernameOnlyMetadata['size'] === strlen($png)
+        && ($usernameOnlyCall[3]['headers']['Authorization'] ?? '')
+            === 'Basic ' . base64_encode('secure-user:'),
+        'HTTPS with a username and empty password sends the expected Basic Auth header'
+    );
+
+    $options['url'] = 'http://ato-source.example';
+    $before = count($calls);
+    $insecureProxy = freshAto();
+    verifyAto(
+        !$insecureProxy->isConfigured() && $insecureProxy->statUpload('auth-insecure.png') === null
+        && count($calls) === $before,
+        'HTTP with a username and empty password is unusable without making a request'
+    );
+
+    $options['username'] = '';
+    $plainProxy = freshAto();
+    verifyAto(
+        $plainProxy->isConfigured() && $plainProxy->statUpload('auth-plain.png')['size'] === strlen($png),
+        'HTTP remains usable without a Basic Auth username'
+    );
+    $plainCall = $calls[array_key_last($calls)];
+    verifyAto(
+        !isset($plainCall[3]['headers']['Authorization'])
+        && $plainCall[3]['redirection'] === 0 && $plainCall[3]['sslverify'] === true,
+        'HTTP without Basic Auth sends no Authorization header, follows no redirects and retains TLS verification'
+    );
+
+    $options['password'] = 'password-without-username';
+    $passwordOnlyProxy = freshAto();
+    verifyAto(
+        $passwordOnlyProxy->isConfigured()
+        && $passwordOnlyProxy->statUpload('auth-password-only.png')['size'] === strlen($png),
+        'HTTP with only a password retains the current no-auth behavior'
+    );
+    $passwordOnlyCall = $calls[array_key_last($calls)];
+    verifyAto(
+        !isset($passwordOnlyCall[3]['headers']['Authorization']),
+        'a password without a username emits no Authorization header'
+    );
+
+    $settingsSentinel = new \stdClass();
+    $originalStoredOptions = get_option(OptionsMedia::OPTION_NAME, $settingsSentinel);
+    $originalSettingsErrors = $GLOBALS['wp_settings_errors'] ?? $settingsSentinel;
+    $originalSettingsUserId = get_current_user_id();
+    $settingsAdministrators = get_users(['role' => 'administrator', 'number' => 1, 'fields' => 'ids']);
+    if ($settingsAdministrators === []) {
+        throw new RuntimeException('The settings checks require one disposable administrator.');
+    }
+    $settingsApiGlobals = [
+        'wp_registered_settings' => $GLOBALS['wp_registered_settings'] ?? $settingsSentinel,
+        'new_allowed_options' => $GLOBALS['new_allowed_options'] ?? $settingsSentinel,
+        'wp_settings_sections' => $GLOBALS['wp_settings_sections'] ?? $settingsSentinel,
+        'wp_settings_fields' => $GLOBALS['wp_settings_fields'] ?? $settingsSentinel,
+    ];
+    $optionsMedia = OptionsMedia::getInstance();
+    $sanitizeCallback = [$optionsMedia, 'sanitizeOptions'];
+    $sanitizeHook = 'sanitize_option_' . OptionsMedia::OPTION_NAME;
+    $originalSanitizePriority = has_filter($sanitizeHook, $sanitizeCallback);
+    $previousPassword = PasswordEncryption::encrypt('previous-password');
+    $previousRawOptions = [
+        'enabled' => false,
+        'url' => 'https://previous-origin.example',
+        'username' => 'previous-user',
+        'password' => $previousPassword,
+        'extension' => ['preserve' => 'unchanged'],
+    ];
+    remove_filter('ask_the_origin_options', $optFilter, PHP_INT_MAX);
+    wp_set_current_user((int) $settingsAdministrators[0]);
+    if ($originalSanitizePriority !== false) {
+        remove_filter($sanitizeHook, $sanitizeCallback, $originalSanitizePriority);
+    }
+    try {
+        update_option(OptionsMedia::OPTION_NAME, $previousRawOptions);
+        $optionsMedia->addSettings();
+
+        $GLOBALS['wp_settings_errors'] = [];
+        update_option(OptionsMedia::OPTION_NAME, [
+            'enabled' => true,
+            'url' => 'https://submitted-url-user:submitted-url-password@invalid.example/?changed=1',
+            'username' => 'submitted-field-user',
+            'password' => 'submitted-field-password',
+            'extension' => ['preserve' => 'changed'],
+        ]);
+        $invalidUrlOptions = get_option(OptionsMedia::OPTION_NAME, []);
+        $urlErrors = get_settings_errors(OptionsMedia::OPTION_NAME);
+        $urlErrorMessage = is_string($urlErrors[0]['message'] ?? null) ? $urlErrors[0]['message'] : '';
+        verifyAto(
+            $invalidUrlOptions === $previousRawOptions
+            && $invalidUrlOptions['url'] === $previousRawOptions['url']
+            && $invalidUrlOptions['username'] === $previousRawOptions['username']
+            && $invalidUrlOptions['password'] === $previousRawOptions['password']
+            && $invalidUrlOptions['enabled'] === $previousRawOptions['enabled']
+            && $invalidUrlOptions['extension'] === $previousRawOptions['extension'],
+            'an invalid URL rejects the whole candidate and preserves the prior URL, username, password envelope, '
+            . 'status and extension'
+        );
+        verifyAto(
+            count($urlErrors) === 1 && ($urlErrors[0]['code'] ?? null) === 'ask_the_origin_url'
+            && $urlErrorMessage !== '' && !str_contains($urlErrorMessage, 'submitted-url-user')
+            && !str_contains($urlErrorMessage, 'submitted-url-password')
+            && !str_contains($urlErrorMessage, 'submitted-field-user')
+            && !str_contains($urlErrorMessage, 'submitted-field-password'),
+            'invalid URL rejection records one nonempty coded error without submitted credentials'
+        );
+
+        $GLOBALS['wp_settings_errors'] = [];
+        update_option(OptionsMedia::OPTION_NAME, [
+            'enabled' => true,
+            'url' => 'http://unsafe-origin.example',
+            'username' => 'username-only-user',
+            'password' => '',
+            'extension' => ['preserve' => 'changed'],
+        ]);
+        $usernameOnlyRejected = get_option(OptionsMedia::OPTION_NAME, []);
+        $httpsErrors = get_settings_errors(OptionsMedia::OPTION_NAME);
+        $httpsErrorMessage = is_string($httpsErrors[0]['message'] ?? null) ? $httpsErrors[0]['message'] : '';
+        verifyAto(
+            $usernameOnlyRejected === $previousRawOptions,
+            'a saved HTTP username with an empty password is rejected atomically'
+        );
+        verifyAto(
+            count($httpsErrors) === 1
+            && ($httpsErrors[0]['code'] ?? null) === 'ask_the_origin_https_basic_auth'
+            && $httpsErrorMessage !== '' && !str_contains($httpsErrorMessage, 'username-only-user'),
+            'HTTP Basic Auth rejection records one nonempty coded error without the submitted username'
+        );
+
+        remove_filter($sanitizeHook, $sanitizeCallback);
+        delete_option(OptionsMedia::OPTION_NAME);
+        wp_set_current_user(0);
+        $optionsMedia->addSettings();
+        $unauthorizedOptions = get_option(OptionsMedia::OPTION_NAME, $settingsSentinel);
+        $unauthorizedSanitizePriority = has_filter($sanitizeHook, $sanitizeCallback);
+        if ($unauthorizedSanitizePriority !== false) {
+            // Model the next authorized admin request, where request-local Settings API hooks start clean.
+            remove_filter($sanitizeHook, $sanitizeCallback, $unauthorizedSanitizePriority);
+        }
+        wp_set_current_user((int) $settingsAdministrators[0]);
+        $optionsMedia->addSettings();
+        $initializedOptions = get_option(OptionsMedia::OPTION_NAME, $settingsSentinel);
+        $GLOBALS['wp_settings_errors'] = [];
+        update_option(OptionsMedia::OPTION_NAME, [
+            'enabled' => true,
+            'url' => 'http://missing-option.example',
+            'username' => 'missing-option-user',
+            'password' => 'missing-option-password',
+        ]);
+        $missingRejected = get_option(OptionsMedia::OPTION_NAME, $settingsSentinel);
+        $missingErrors = get_settings_errors(OptionsMedia::OPTION_NAME);
+        $missingErrorMessage = is_string($missingErrors[0]['message'] ?? null) ? $missingErrors[0]['message'] : '';
+        verifyAto(
+            $unauthorizedOptions === $settingsSentinel
+            && $initializedOptions === [] && $missingRejected === $initializedOptions,
+            'only authorized Settings API registration initializes a missing option and a rejected save leaves it '
+            . 'unchanged'
+        );
+        verifyAto(
+            count($missingErrors) === 1
+            && ($missingErrors[0]['code'] ?? null) === 'ask_the_origin_https_basic_auth'
+            && $missingErrorMessage !== '' && !str_contains($missingErrorMessage, 'missing-option-user')
+            && !str_contains($missingErrorMessage, 'missing-option-password'),
+            'the rejected initialized save records one nonempty coded error without submitted credentials'
+        );
+
+        delete_option(OptionsMedia::OPTION_NAME);
+        $GLOBALS['wp_settings_errors'] = [];
+        update_option(OptionsMedia::OPTION_NAME, [
+            'enabled' => true,
+            'url' => 'https://valid-origin.example/',
+            'username' => 'valid-user',
+            'password' => 'valid-password',
+        ]);
+        $validStoredOptions = get_option(OptionsMedia::OPTION_NAME, []);
+        verifyAto(
+            $validStoredOptions['enabled'] === true
+            && $validStoredOptions['url'] === 'https://valid-origin.example'
+            && $validStoredOptions['username'] === 'valid-user'
+            && is_array($validStoredOptions['password'])
+            && PasswordEncryption::decrypt($validStoredOptions['password']) === 'valid-password'
+            && !str_contains(wp_json_encode($validStoredOptions['password']), 'valid-password'),
+            'a valid missing-option update/add path remains decryptable after Core sanitizes it twice'
+        );
+    } finally {
+        $currentSanitizePriority = has_filter($sanitizeHook, $sanitizeCallback);
+        if ($currentSanitizePriority !== false) {
+            remove_filter($sanitizeHook, $sanitizeCallback, $currentSanitizePriority);
+        }
+        if ($originalStoredOptions === $settingsSentinel) {
+            delete_option(OptionsMedia::OPTION_NAME);
+        } else {
+            update_option(OptionsMedia::OPTION_NAME, $originalStoredOptions);
+        }
+        if ($originalSanitizePriority !== false) {
+            add_filter($sanitizeHook, $sanitizeCallback, $originalSanitizePriority);
+        }
+        if ($originalSettingsErrors === $settingsSentinel) {
+            unset($GLOBALS['wp_settings_errors']);
+        } else {
+            $GLOBALS['wp_settings_errors'] = $originalSettingsErrors;
+        }
+        foreach ($settingsApiGlobals as $global => $originalValue) {
+            if ($originalValue === $settingsSentinel) {
+                unset($GLOBALS[$global]);
+            } else {
+                $GLOBALS[$global] = $originalValue;
+            }
+        }
+        add_filter('ask_the_origin_options', $optFilter, PHP_INT_MAX);
+        wp_set_current_user($originalSettingsUserId);
+    }
+
+    foreach (['url-constant', 'username-constant'] as $constantCase) {
+        $constantCommand = 'eval-file ' . escapeshellarg(__DIR__ . '/basic-auth-constants.php') . ' '
+            . escapeshellarg($constantCase) . ' --path=' . escapeshellarg(ABSPATH)
+            . ' --url=' . escapeshellarg(home_url()) . ' --quiet';
+        $constantResult = WP_CLI::runcommand($constantCommand, [
+            'launch' => true,
+            'return' => 'all',
+            'exit_error' => false,
+        ]);
+        $constantReport = json_decode(trim($constantResult->stdout), true);
+        verifyAto(
+            $constantResult->return_code === 0 && is_array($constantReport)
+            && ($constantReport['case'] ?? null) === $constantCase
+            && ($constantReport['ok'] ?? false) === true,
+            $constantCase . ' is atomically rejected with one safe error and no runtime request in an isolated process'
+        );
+    }
+
+    $options = ['enabled' => true, 'url' => 'https://ato-source.example', 'username' => 'test', 'password' => 'first'];
+    $calls = [];
     $proxy = freshAto();
     $missing = false;
     $one = $proxy->openUpload('remote.png', $missing, $deadline);
@@ -371,6 +630,13 @@ try {
         'credentials isolate persistent cache entries'
     );
     $options['password'] = 'first';
+    $options['url'] = 'https://other-source.example';
+    $before = count($calls);
+    verifyAto(
+        bytesAto(freshAto()->openUpload('remote.png')) === $body && count($calls) === $before + 1,
+        'source URLs isolate persistent cache entries'
+    );
+    $options['url'] = 'https://ato-source.example';
     verifyAto(
         $fixtureFilesystem->put_contents($root . '/uploads/remote.png', 'local', 0600),
         'private local-precedence fixture is written'

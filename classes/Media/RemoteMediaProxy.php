@@ -440,6 +440,7 @@ final class RemoteMediaProxy
             !$options['enabled'] || !isset($options['url'], $options['username'], $options['password'])
             || !is_string($options['url']) || !is_string($options['username']) || !is_string($options['password'])
             || !$optionsMedia->isValidUrl($options['url'])
+            || ($options['username'] !== '' && wp_parse_url($options['url'], PHP_URL_SCHEME) !== 'https')
             || strtolower((string) wp_parse_url($options['url'], PHP_URL_HOST))
                 === strtolower((string) wp_parse_url(home_url(), PHP_URL_HOST))
         ) {

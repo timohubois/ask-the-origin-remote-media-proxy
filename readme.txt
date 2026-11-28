@@ -16,11 +16,11 @@ Ask the Origin – Remote Media Proxy displays missing media on a local or stagi
 
 Files already present on your site take precedence. Retrieved files are cached privately, without being added to the uploads directory or imported into the Media Library.
 
-Configure the source and optional HTTP Basic Auth under **Settings > Media**. No plugin is needed on the source site. The proxy remains disabled until you enable it; it does not enable itself based on the WordPress environment type.
+Configure the source and optional HTTP Basic Auth under **Settings > Media**. Basic Auth requires an HTTPS source; HTTP sources are available only without it. No plugin is needed on the source site. The proxy remains disabled until you enable it; it does not enable itself based on the WordPress environment type.
 
 **Features**
 
-* Connect to sources protected by HTTP Basic Auth.
+* Connect to HTTPS sources protected by HTTP Basic Auth.
 * Integrate with [Timber](https://github.com/timber/timber) 1 and 2 resize filters and [Flynt](https://github.com/flyntwp/flynt)'s `resizeDynamic` calls.
 * Enable or disable the proxy through a native Media toolbar menu, available to users who can manage settings.
 * Use per-site settings on Multisite or supply configuration in code.
@@ -35,7 +35,7 @@ The source must use a different hostname and matching uploads paths relative to 
 
 1. Under **Plugins > Add New**, search for **Ask the Origin – Remote Media Proxy**, install it and activate it. Alternatively, upload the plugin folder to /wp-content/plugins/ask-the-origin-remote-media-proxy/.
 2. Check the server-routing requirements below before enabling the proxy.
-3. In **Settings > Media**, set **Remote site URL** to the source site's base URL and enter any required HTTP Basic Auth credentials.
+3. In **Settings > Media**, set **Remote site URL** to the source site's base URL. Use an HTTPS URL if you enter HTTP Basic Auth credentials.
 4. Enable the proxy and save changes, then check a page with missing media.
 
 **Apache:** the plugin manages a marked block in `WP_CONTENT_DIR/.htaccess`. This requires `mod_rewrite`, a writable content directory, and uploads within the content directory and its public URL path.
@@ -78,9 +78,9 @@ Obtain the URI each request rather than storing it. Code that requires a physica
 
 = How are credentials and protected media handled? =
 
-Use HTTPS and trust the configured source. Saved passwords are encrypted using WordPress authentication keys; changing those keys or the site ID requires re-entering saved passwords.
+Trust the configured source. A nonempty Basic Auth username requires HTTPS; an HTTP source remains available only without Basic Auth. A password without a username does not enable Basic Auth or send an Authorization header.
 
-Administrators with access to Media settings can inspect the saved password. Code-supplied passwords are not stored or displayed.
+Saved passwords are encrypted using WordPress authentication keys; changing those keys or the site ID requires re-entering saved passwords. Administrators with access to Media settings can inspect the saved password. Code-supplied passwords are not stored or displayed.
 
 The plugin follows WordPress's allowed file types, but does not sanitize SVG content if SVG uploads are enabled.
 
@@ -94,6 +94,8 @@ Yes. Define any of these constants in `wp-config.php` to override saved settings
 * `ASK_THE_ORIGIN_PASSWORD`: the HTTP Basic Auth password.
 
 Use strings for the URL and credentials. Defined false and empty strings are intentional overrides. Constant-controlled fields are disabled in Media settings; their saved values remain available if the constants are removed.
+
+A nonempty effective username enables Basic Auth and requires an HTTPS source URL. An HTTP configuration with a nonempty username is unusable and makes no remote request. HTTP remains available when the username is empty; a password alone sends no Authorization header.
 
 Configuration is applied in this order: **saved settings, constants, then the `ask_the_origin_options` filter**. The filter receives and must return an options array. Its keys are `enabled`, `url`, `username` and `password`; preserve any other values you are not changing.
 
@@ -125,7 +127,7 @@ Disable the proxy before moving WordPress or its content directory.
 
 == Remote requests ==
 
-When enabled, the plugin requests missing media from your configured source site. Requests include the file path and any Basic Auth credentials you provide. Visitor cookies and authorization headers are not forwarded. No developer-operated service is used.
+When enabled, the plugin requests missing media from your configured source site. Requests include the file path and, only for an HTTPS source with a nonempty configured username, its Basic Auth credentials. Visitor cookies and authorization headers are not forwarded. No developer-operated service is used.
 
 == Want to contribute? ==
 
