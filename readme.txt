@@ -3,7 +3,7 @@ Contributors: timohubois
 Tags: uploads, development, media, proxy
 Requires at least: 7.0
 Tested up to: 7.1
-Stable tag: 1.1.2
+Stable tag: 1.1.3
 Requires PHP: 8.3
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
@@ -135,6 +135,10 @@ Report issues or contribute on [GitHub](https://github.com/timohubois/ask-the-or
 
 == Changelog ==
 
+= 1.1.3 =
+* Limit remote downloads and reused cached remote files to the current WordPress maximum upload size.
+* Require HTTPS when a Basic Auth username is configured. Unauthenticated HTTP remains supported.
+
 = 1.1.2 =
 * Fix a toolbar nonce field collision that prevented native Classic Editor autosaves for users who can manage settings.
 
@@ -142,3 +146,8 @@ Report issues or contribute on [GitHub](https://github.com/timohubois/ask-the-or
 * Fix the Media toolbar icon and its alignment on WordPress 7.2 while keeping compatibility with older supported WordPress versions.
 
 See [earlier releases](https://github.com/timohubois/ask-the-origin-remote-media-proxy/releases) for older changes.
+
+== Upgrade Notice ==
+
+= 1.1.3 =
+If your origin uses HTTP with Basic Auth, switch to an HTTPS origin URL or remove the Basic Auth username to continue without authentication.
