@@ -80,7 +80,7 @@ Obtain the URI each request rather than storing it. Code that requires a physica
 
 Trust the configured source. A nonempty Basic Auth username requires HTTPS; an HTTP source remains available only without Basic Auth. A password without a username does not enable Basic Auth or send an Authorization header.
 
-Saved passwords are encrypted using WordPress authentication keys; changing those keys or the site ID requires re-entering saved passwords. Saved and code-supplied passwords are never displayed in Media settings. The password field always opens empty: leave it blank to keep the saved credential, enter a nonempty value to replace it, or select **Remove saved password** to delete it. A credential made unreadable by changed keys or site ID is preserved by a blank save and can still be removed or replaced explicitly.
+Saved passwords are encrypted using WordPress authentication keys; changing those keys or the site ID requires re-entering saved passwords. Administrators with access to Media settings can inspect the saved password. Code-supplied passwords are not stored or displayed.
 
 The plugin follows WordPress's allowed file types, but does not sanitize SVG content if SVG uploads are enabled.
 
