@@ -42,6 +42,8 @@ The dropdown has two items:
 
 Status changes use a permission-checked, site-bound, nonce-protected POST and retain the other saved settings and credentials. Without JavaScript, the status link opens Media settings instead. If `ASK_THE_ORIGIN_ENABLED` or the options filter prevents changing the effective status, the row is read-only; its screen-reader text explains that configuration code controls it. Filters that only set other fields do not lock the status toggle.
 
+Saved Basic Auth passwords are encrypted with WordPress authentication keys and are never rendered back into Media settings. The password field is empty whenever the page opens: leave it blank to retain the saved credential, enter a nonempty value to replace it, or select **Remove saved password** to delete it. An unreadable saved credential is likewise kept on a blank save and can be removed or replaced explicitly.
+
 On Multisite, the status and toggle apply only to the current site, whether the plugin is site-activated or network-activated. This remains a per-site status in Network Admin, not a network-wide proxy switch. The accessible menu description identifies the site. The icon remains available at WordPress's mobile toolbar breakpoint, and flex alignment centers the icon, dropdown dot and status text within the native responsive row sizes.
 
 Existing destination files are used first, then fresh cached files, then media retrieved from the source. The plugin does not copy content, synchronize uploads or import Media Library records. Copy the site's content separately when preparing a local or staging site.
