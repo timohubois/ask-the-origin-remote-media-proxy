@@ -135,8 +135,12 @@ final class RemoteMediaProxy
             return null;
         }
         ['key' => $key, 'url' => $remoteUrl, 'headers' => $headers] = $remote;
+        $maxResponseSize = wp_max_upload_size();
+        if (!is_int($maxResponseSize) || $maxResponseSize < 1 || $maxResponseSize === PHP_INT_MAX) {
+            return null;
+        }
         $cache = new FileCache(strtolower(pathinfo($relativePath, PATHINFO_EXTENSION)));
-        $cached = $this->cachedUpload($cache, $key, $mimeType, $metadataOnly);
+        $cached = $this->cachedUpload($cache, $key, $mimeType, $metadataOnly, $maxResponseSize);
         if ($cached !== null) {
             return $cached;
         }
@@ -146,14 +150,18 @@ final class RemoteMediaProxy
         if (isset($this->downloads[$key])) {
             $file = $this->downloads[$key];
             clearstatcache(true, $file['path']);
-            if (!is_file($file['path']) || @filesize($file['path']) !== $file['size']) {
-                // Do not reopen an externally removed or truncated request snapshot.
+            if (
+                $file['size'] > $maxResponseSize
+                || !is_file($file['path']) || @filesize($file['path']) !== $file['size']
+            ) {
+                // Do not reopen an oversized, externally removed or truncated request snapshot.
                 return null;
             }
             return $metadataOnly ? ['size' => $file['size'], 'type' => $file['type']] : $file;
         }
         if ($metadataOnly && array_key_exists($key, $this->metadata)) {
-            return $this->metadata[$key];
+            $metadata = $this->metadata[$key];
+            return $metadata !== null && $metadata['size'] > $maxResponseSize ? null : $metadata;
         }
         if (!$metadataOnly && array_key_exists($key, $this->downloads)) {
             $missing = isset($this->missing[$key]);
@@ -162,10 +170,17 @@ final class RemoteMediaProxy
         // Negative results are scoped to this operation: a failed HEAD must not prevent a usable GET.
         if ($metadataOnly) {
             $this->metadata[$key] = null;
-            return $this->metadata[$key] = $this->requestRemote($remoteUrl, $headers, $mimeType, true);
+            return $this->metadata[$key] = $this->requestRemote(
+                $remoteUrl,
+                $headers,
+                $mimeType,
+                true,
+                $missing,
+                $maxResponseSize
+            );
         }
         $this->downloads[$key] = null;
-        $file = $this->requestRemote($remoteUrl, $headers, $mimeType, false, $missing);
+        $file = $this->requestRemote($remoteUrl, $headers, $mimeType, false, $missing, $maxResponseSize);
         if ($missing) {
             $this->missing[$key] = true;
         }
@@ -173,7 +188,7 @@ final class RemoteMediaProxy
             $this->metadata[$key] = ['size' => $file['size'], 'type' => $file['type']];
             if ($cache->publish($key, $file['path']) !== null) {
                 unset($this->downloads[$key]);
-                return $this->cachedUpload($cache, $key, $mimeType, false);
+                return $this->cachedUpload($cache, $key, $mimeType, false, $maxResponseSize);
             }
             // Unavailable cache storage must not prevent delivery of a completed, validated download.
             $this->downloads[$key] = $file;
@@ -256,16 +271,26 @@ final class RemoteMediaProxy
     /**
      * Read cache metadata or transfer an independently opened reader to the caller.
      *
-     * @param FileCache $cache        Generic cache scoped to remote downloads.
-     * @param string    $key          Site, source, credentials and MIME-policy identity.
-     * @param string    $type         MIME type allowed by the current WordPress context.
-     * @param boolean   $metadataOnly Whether to close the reader after inspecting its metadata.
+     * @param FileCache $cache           Generic cache scoped to remote downloads.
+     * @param string    $key             Site, source, credentials and MIME-policy identity.
+     * @param string    $type            MIME type allowed by the current WordPress context.
+     * @param boolean   $metadataOnly    Whether to close the reader after inspecting its metadata.
+     * @param integer   $maxResponseSize Current native upload limit for remote content.
      * @return array{size:int,type:string,reader?:MediaFile,expires?:int}|null Fresh metadata or bytes, or a miss.
      */
-    private function cachedUpload(FileCache $cache, string $key, string $type, bool $metadataOnly): ?array
-    {
+    private function cachedUpload(
+        FileCache $cache,
+        string $key,
+        string $type,
+        bool $metadataOnly,
+        int $maxResponseSize
+    ): ?array {
         $reader = $cache->open($key, $type, self::MAX_AGE, $expiresAt);
         if ($reader === null) {
+            return null;
+        }
+        if ($reader->size > $maxResponseSize) {
+            $reader->close();
             return null;
         }
         $file = ['size' => $reader->size, 'type' => $reader->type];
@@ -279,11 +304,12 @@ final class RemoteMediaProxy
     /**
      * Validate a remote response; complete body files remain request-owned until cache publication.
      *
-     * @param string               $remoteUrl    Source URL with individually encoded upload path segments.
-     * @param array<string,string> $headers      Source request headers, including configured authentication.
-     * @param string               $mimeType     Expected MIME type allowed by the current WordPress context.
-     * @param boolean              $metadataOnly Whether to send HEAD instead of downloading with GET.
-     * @param boolean              $missing      Receives whether the remote returned HTTP 404, never a transport error.
+     * @param string               $remoteUrl       Source URL with individually encoded upload path segments.
+     * @param array<string,string> $headers         Source request headers, including configured authentication.
+     * @param string               $mimeType        Expected MIME type allowed by the current WordPress context.
+     * @param boolean              $metadataOnly    Whether to send HEAD instead of downloading with GET.
+     * @param boolean              $missing         Receives whether the remote returned HTTP 404, never a transport error.
+     * @param integer              $maxResponseSize Maximum accepted metadata or staged response size.
      * @return array{size:int,type:string,path?:string,expires?:int}|null Validated result, or null on failure.
      */
     private function requestRemote(
@@ -291,7 +317,8 @@ final class RemoteMediaProxy
         array $headers,
         string $mimeType,
         bool $metadataOnly,
-        bool &$missing = false
+        bool &$missing,
+        int $maxResponseSize
     ): ?array {
         $requestArgs = [
             'redirection' => 0,
@@ -313,6 +340,8 @@ final class RemoteMediaProxy
             if ($temporary !== null) {
                 $requestArgs['stream'] = true;
                 $requestArgs['filename'] = $temporary;
+                // Fetch one sentinel byte beyond the policy so an unknown-length overflow cannot look complete.
+                $requestArgs['limit_response_size'] = $maxResponseSize + 1;
             }
             $response = $metadataOnly
                 ? wp_safe_remote_head($remoteUrl, $requestArgs)
@@ -338,20 +367,20 @@ final class RemoteMediaProxy
             ) {
                 return null;
             }
+            $declaredSize = $contentLength === ''
+                ? null
+                : self::contentLength($contentLength, $maxResponseSize);
             if ($metadataOnly) {
-                if (
-                    !ctype_digit($contentLength) || (int) $contentLength < 1
-                    || (string) (int) $contentLength !== ltrim($contentLength, '0')
-                ) {
-                    return null;
-                }
-                return ['size' => (int) $contentLength, 'type' => $mimeType];
+                return $declaredSize === null ? null : ['size' => $declaredSize, 'type' => $mimeType];
+            }
+            if ($contentLength !== '' && $declaredSize === null) {
+                return null;
             }
             clearstatcache(true, $temporary);
             $size = @filesize($temporary);
             if (
-                !is_int($size) || $size < 1
-                || ($contentLength !== '' && ltrim($contentLength, '0') !== (string) $size)
+                !is_int($size) || $size < 1 || $size > $maxResponseSize
+                || ($declaredSize !== null && $declaredSize !== $size)
             ) {
                 return null;
             }
@@ -362,6 +391,29 @@ final class RemoteMediaProxy
                 TemporaryFile::remove($temporary);
             }
         }
+    }
+
+    /**
+     * Parse a positive decimal response length without integer coercion or overflow.
+     *
+     * @param string  $value   Untrusted Content-Length header value.
+     * @param integer $maximum Largest accepted response size.
+     * @return integer|null Valid in-range byte count, or null for malformed, zero or oversized values.
+     */
+    private static function contentLength(string $value, int $maximum): ?int
+    {
+        if (!ctype_digit($value)) {
+            return null;
+        }
+        $value = ltrim($value, '0');
+        $maximumString = (string) $maximum;
+        if (
+            $value === '' || strlen($value) > strlen($maximumString)
+            || (strlen($value) === strlen($maximumString) && strcmp($value, $maximumString) > 0)
+        ) {
+            return null;
+        }
+        return (int) $value;
     }
 
     /**

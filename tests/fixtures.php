@@ -146,9 +146,11 @@ imagepng($image);
 $png = ob_get_clean();
 imagedestroy($image);
 $calls = [];
+$stagedSizes = [];
 $status = 200;
 $derivativeStatus = 404;
 $body = $png;
+$contentLength = null;
 $httpFilter = static function (
     $pre,
     $args,
@@ -158,25 +160,37 @@ $httpFilter = static function (
     &$status,
     &$derivativeStatus,
     &$body,
+    &$contentLength,
+    &$stagedSizes,
     $fixtureFilesystem
 ) {
     $name = basename((string) wp_parse_url($url, PHP_URL_PATH));
     $originals = ['source.png', 'source.jpg', 'source.gif', 'remote.png', 'fallback.png'];
-    $code = in_array($name, $originals, true) ? $status : $derivativeStatus;
-    $calls[] = [$args['method'], $name, $code];
+    $isOriginal = in_array($name, $originals, true) || str_starts_with($name, 'limit-');
+    $code = $isOriginal ? $status : $derivativeStatus;
+    $calls[] = [$args['method'], $name, $code, $args];
     if ($code === 'error') {
         return new WP_Error('fixture_transport', 'Intercepted transport failure');
     }
-    if ($code === 200 && !empty($args['stream'])) {
+    if (($code === 200 || $code === 'partial-error') && !empty($args['stream'])) {
+        $limit = isset($args['limit_response_size']) && is_int($args['limit_response_size'])
+            ? $args['limit_response_size']
+            : strlen($body);
+        $stagedBody = substr($body, 0, $limit);
+        $stagedSizes[$name] = strlen($stagedBody);
         verifyAto(
-            $fixtureFilesystem->put_contents($args['filename'], $body, 0600),
+            $fixtureFilesystem->put_contents($args['filename'], $stagedBody, 0600),
             'intercepted HTTP response is written to its private staging file'
         );
+    }
+    if ($code === 'partial-error') {
+        return new WP_Error('fixture_transport', 'Intercepted transport failure after a partial response');
     }
     $mime = match (strtolower(pathinfo($name, PATHINFO_EXTENSION))) {
         'jpg' => 'image/jpeg', 'gif' => 'image/gif', default => 'image/png'
     };
-    return ['headers' => ['content-type' => $mime,'content-length' => (string) strlen($body)],'body' => '',
+    $responseLength = $contentLength ?? (string) strlen($body);
+    return ['headers' => ['content-type' => $mime,'content-length' => $responseLength],'body' => '',
         'response' => ['code' => $code,'message' => 'Fixture'],'cookies' => []];
 };
 add_filter('ask_the_origin_options', $optFilter, PHP_INT_MAX);
