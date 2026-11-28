@@ -24,7 +24,19 @@ Progress and the final summary use `WP_CLI::log()`: `--quiet` suppresses them wi
 
 Fixture operations use a local `WP_Filesystem_Direct` instance without replacing the global transport or requesting credentials. Directories and seeded files use explicit private permissions; initial directory creation also uses a restrictive umask that is restored immediately. Writes, permission changes, expiration timestamps and intermediate deletions are checked; final cleanup attempts every deletion and reports failures instead of printing a success summary. Deletion stays non-recursive and independent of WordPress deletion filters.
 
-The checks cover signed resizing, local precedence, caching, stream reads and cleanup. They also verify HTTPS-only Basic Auth after effective filtered and constant-controlled configuration resolves, unchanged unauthenticated HTTP behavior, zero redirects, TLS verification, atomic settings rejection, encrypted valid saves and errors that omit submitted credentials. Constant cases run in deadline-bounded child processes because PHP constants cannot be undefined. CI runs against Timber 1 and 2 and logs the resolved versions.
+The checks cover signed resizing, local precedence, caching, stream reads and cleanup. They also verify HTTPS-only Basic Auth after effective filtered and constant-controlled configuration resolves, unchanged unauthenticated HTTP behavior, zero redirects, TLS verification, atomic URL and authentication-tuple rejection, encrypted valid saves and errors that omit submitted credentials. Constant cases run in deadline-bounded child processes because PHP constants cannot be undefined. CI runs against Timber 1 and 2 and logs the resolved versions.
+
+## Media settings and credential suite
+
+With the plugin active in a disposable single-site WordPress installation, run:
+
+```sh
+wp eval-file /absolute/path/to/checkout/tests/credentials.php
+```
+
+This suite uses real Settings API registration and `update_option()` sanitization while inspecting raw option storage separately from effective filtered configuration. It verifies empty password rendering without plaintext, ciphertext or secret-derived lengths; byte-for-byte preservation on blank saves and reopen; fresh-nonce replacement; explicit removal; atomic conflict and malformed-control rejection with non-sensitive errors; unreadable-envelope preservation, removal and replacement; one-time update-to-add double sanitization; status-only credential preservation; and filter-provided password isolation.
+
+A deadline-bounded child process covers password-constant behavior because PHP constants cannot be undefined. The suite fails fast unless PHP provides `pcntl_async_signals()`, `pcntl_signal()` and `pcntl_alarm()`, which enforce its wall-clock deadline. The suite suspends plugin Apache-routing callbacks around fixture writes and restores its users, options, filters, settings globals and errors. It changes site options temporarily: **run only in a disposable installation, never on a live project**. CI runs it once, independently of the Timber-version matrix coverage.
 
 ## Toolbar menu and toggle suite
 
