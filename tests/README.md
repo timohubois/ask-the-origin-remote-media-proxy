@@ -24,7 +24,7 @@ Progress and the final summary use `WP_CLI::log()`: `--quiet` suppresses them wi
 
 Fixture operations use a local `WP_Filesystem_Direct` instance without replacing the global transport or requesting credentials. Directories and seeded files use explicit private permissions; initial directory creation also uses a restrictive umask that is restored immediately. Writes, permission changes, expiration timestamps and intermediate deletions are checked; final cleanup attempts every deletion and reports failures instead of printing a success summary. Deletion stays non-recursive and independent of WordPress deletion filters.
 
-The checks cover signed resizing, local precedence, caching, stream reads and cleanup. CI runs against Timber 1 and 2 and logs the resolved versions.
+The checks cover signed resizing, local precedence, caching, stream reads and cleanup. They also verify HTTPS-only Basic Auth after effective filtered and constant-controlled configuration resolves, unchanged unauthenticated HTTP behavior, zero redirects, TLS verification, atomic settings rejection, encrypted valid saves and errors that omit submitted credentials. Constant cases run in deadline-bounded child processes because PHP constants cannot be undefined. CI runs against Timber 1 and 2 and logs the resolved versions.
 
 ## Toolbar menu and toggle suite
 

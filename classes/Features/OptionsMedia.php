@@ -134,6 +134,11 @@ final class OptionsMedia
      */
     public function addSettings(): void
     {
+        $capability = apply_filters('option_page_capability_media', 'manage_options');
+        if (is_string($capability) && $capability !== '' && current_user_can($capability)) {
+            // Prevent Core's update-to-add fallback from sanitizing a rejected first save twice.
+            add_option(self::OPTION_NAME, [], '', false);
+        }
         register_setting('media', self::OPTION_NAME, [
             'type' => 'array',
             'sanitize_callback' => [$this, 'sanitizeOptions'],
@@ -176,10 +181,10 @@ final class OptionsMedia
     }
 
     /**
-     * Validate submitted settings without overwriting locked fields or saving unreadable credentials.
+     * Validate submitted settings without overwriting locked fields or saving unsafe or unreadable credentials.
      *
      * @param mixed $input Submitted settings or an already sanitized value from the Settings API.
-     * @return array<string,mixed> Persistable settings, or unchanged prior settings when encryption fails.
+     * @return array<string,mixed> Persistable settings, or unchanged prior settings when validation fails.
      */
     public function sanitizeOptions(mixed $input): array
     {
@@ -197,14 +202,31 @@ final class OptionsMedia
                 self::OPTION_NAME,
                 'ask_the_origin_url',
                 __(
-                    'Use an HTTP or HTTPS site URL without credentials, query or fragment.',
+                    'Use an HTTP or HTTPS site URL without credentials, query or fragment. Settings were unchanged.',
                     'ask-the-origin-remote-media-proxy'
                 )
             );
-            $url = is_string($previousOptions['url'] ?? null) ? $previousOptions['url'] : '';
+            return $previousOptions;
         }
         $username = isset($input['username']) && is_string($input['username'])
             ? sanitize_text_field($input['username']) : '';
+        $candidateUrl = defined('ASK_THE_ORIGIN_URL') ? constant('ASK_THE_ORIGIN_URL') : $url;
+        $candidateUsername = defined('ASK_THE_ORIGIN_USERNAME')
+            ? constant('ASK_THE_ORIGIN_USERNAME') : $username;
+        if (
+            is_string($candidateUrl) && is_string($candidateUsername) && $candidateUsername !== ''
+            && wp_parse_url($candidateUrl, PHP_URL_SCHEME) !== 'https'
+        ) {
+            add_settings_error(
+                self::OPTION_NAME,
+                'ask_the_origin_https_basic_auth',
+                __(
+                    'Basic Auth requires HTTPS. Use an HTTPS URL or remove the username. Settings were unchanged.',
+                    'ask-the-origin-remote-media-proxy'
+                )
+            );
+            return $previousOptions;
+        }
         try {
             $password = $this->sanitizePassword($input, $previousOptions['password'] ?? null);
         } catch (\Throwable) {

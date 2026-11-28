@@ -165,10 +165,20 @@ $httpFilter = static function (
     $fixtureFilesystem
 ) {
     $name = basename((string) wp_parse_url($url, PHP_URL_PATH));
-    $originals = ['source.png', 'source.jpg', 'source.gif', 'remote.png', 'fallback.png'];
+    $originals = [
+        'source.png',
+        'source.jpg',
+        'source.gif',
+        'remote.png',
+        'fallback.png',
+        'auth-secure.png',
+        'auth-username-only.png',
+        'auth-plain.png',
+        'auth-password-only.png',
+    ];
     $isOriginal = in_array($name, $originals, true) || str_starts_with($name, 'limit-');
     $code = $isOriginal ? $status : $derivativeStatus;
-    $calls[] = [$args['method'], $name, $code, $args];
+    $calls[] = [$args['method'], $name, $code, $args, $url];
     if ($code === 'error') {
         return new WP_Error('fixture_transport', 'Intercepted transport failure');
     }
