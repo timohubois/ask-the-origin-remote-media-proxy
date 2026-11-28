@@ -455,6 +455,11 @@ try {
         wp_set_current_user(0);
         $optionsMedia->addSettings();
         $unauthorizedOptions = get_option(OptionsMedia::OPTION_NAME, $settingsSentinel);
+        $unauthorizedSanitizePriority = has_filter($sanitizeHook, $sanitizeCallback);
+        if ($unauthorizedSanitizePriority !== false) {
+            // Model the next authorized admin request, where request-local Settings API hooks start clean.
+            remove_filter($sanitizeHook, $sanitizeCallback, $unauthorizedSanitizePriority);
+        }
         wp_set_current_user((int) $settingsAdministrators[0]);
         $optionsMedia->addSettings();
         $initializedOptions = get_option(OptionsMedia::OPTION_NAME, $settingsSentinel);

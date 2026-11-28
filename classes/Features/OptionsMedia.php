@@ -134,7 +134,10 @@ final class OptionsMedia
      */
     public function addSettings(): void
     {
+        // Match Core's Media settings capability filter rather than inventing a separate permission boundary.
+        // phpcs:disable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
         $capability = apply_filters('option_page_capability_media', 'manage_options');
+        // phpcs:enable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
         if (is_string($capability) && $capability !== '' && current_user_can($capability)) {
             // Prevent Core's update-to-add fallback from sanitizing a rejected first save twice.
             add_option(self::OPTION_NAME, [], '', false);
