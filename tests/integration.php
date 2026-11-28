@@ -4,6 +4,7 @@
 
 namespace AskTheOrigin\Tests;
 
+use ErrorException;
 use FilesystemIterator;
 use Imagick;
 use RecursiveDirectoryIterator;
@@ -851,6 +852,7 @@ try {
     require_once ABSPATH . WPINC . '/class-wp-image-editor.php';
     require_once ABSPATH . WPINC . '/class-wp-image-editor-gd.php';
     /** Reproduce native Timber saving an unchanged image after an editor crop failure. */
+    // phpcs:ignore PSR1.Classes.ClassDeclaration.MultipleClasses -- CLI-only image-editor fixture.
     class AtoReviewFailedCrop extends WP_Image_Editor_GD
     {
         public function crop($src_x, $src_y, $src_w, $src_h, $dst_w = null, $dst_h = null, $src_abs = false)
@@ -876,8 +878,353 @@ try {
         imageSizeAto($cropUrl) === [155, 77],
         'failed cropping does not poison the cache and a later attempt can recover'
     );
-    $dimensionCases = [[0, 81, 162, 81], [161, 0, 161, 81], [320, 160, 320, 160],
-        [401, 201, 401, 201], [101.6, 50.6, 102, 51]];
+
+    /** Count construction without changing the native GD resize implementation. */
+    // phpcs:ignore PSR1.Classes.ClassDeclaration.MultipleClasses -- CLI-only image-editor fixture.
+    class AtoCountingEditor extends WP_Image_Editor_GD
+    {
+        public function __construct($file)
+        {
+            ++$GLOBALS['ato_editor_count'];
+            parent::__construct($file);
+        }
+    }
+    $GLOBALS['ato_editor_count'] = 0;
+    $countingEditorFilter = static fn() => [AtoCountingEditor::class];
+    $adapter = (new ReflectionClass(Adapter::class))->newInstanceWithoutConstructor();
+    $pixelMethod = new ReflectionMethod(Adapter::class, 'pixelLimit');
+    $fitsMethod = new ReflectionMethod(Adapter::class, 'fitsPixelLimit');
+    $numericErrors = [];
+    $numericErrorHandler = static function ($severity, $message, $file, $line) use (&$numericErrors) {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.prevent_path_disclosure_error_reporting -- Respect @ suppression in CLI fixtures.
+        if (!(error_reporting() & $severity)) {
+            return false;
+        }
+        $numericErrors[] = [$severity, $message, $file, $line];
+        // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- CLI-only warning promotion, not output.
+        throw new ErrorException($message, 0, $severity, $file, $line);
+    };
+    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Warnings fail numeric boundary checks.
+    set_error_handler($numericErrorHandler);
+    try {
+        verifyAto(
+            $pixelMethod->invoke($adapter) === 2560 * 2560
+            && $fitsMethod->invoke($adapter, 2560, 2560, 1, 2560 * 2560)
+            && !$fitsMethod->invoke($adapter, 2141, 3061, 1, 2560 * 2560)
+            && $fitsMethod->invoke($adapter, PHP_INT_MAX, 1, 1, PHP_INT_MAX)
+            && !$fitsMethod->invoke($adapter, PHP_INT_MAX, 1, 2, PHP_INT_MAX)
+            && !$fitsMethod->invoke($adapter, PHP_INT_MAX, PHP_INT_MAX, 1, PHP_INT_MAX)
+            && !$fitsMethod->invoke($adapter, 1, 1, PHP_INT_MAX, 2560 * 2560)
+            && $numericErrors === [],
+            'pixel checks accept exact boundaries and reject aggregate overflow without warnings'
+        );
+    } finally {
+        restore_error_handler();
+    }
+
+    $pixelPolicy = 320 * 160;
+    $pixelFilter = static function ($default) use (&$pixelPolicy) {
+        return $pixelPolicy;
+    };
+    add_filter('ask_the_origin_timber_pixel_limit', $pixelFilter, PHP_INT_MAX);
+    add_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+    try {
+        $body = $png;
+        $derivativeStatus = 200;
+        $pixelPolicy = 0;
+        freshAto();
+        $before = count($calls);
+        $beforeEditors = $GLOBALS['ato_editor_count'];
+        $directUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-policy-direct.png'),
+            400,
+            200
+        );
+        $direct = imageAto($directUrl);
+        $directTarget = basename(recipeAto($directUrl)['target']);
+        verifyAto(
+            $direct !== null
+            && requestsAto($calls, $before) === [['GET', $directTarget, 200]]
+            && $GLOBALS['ato_editor_count'] === $beforeEditors,
+            'a direct derivative bypasses disabled generation without source retrieval or editing'
+        );
+        $direct->close();
+
+        $derivativeStatus = 404;
+        foreach ([0, -1, '51200', 51200.0, 2560 * 2560 + 1, PHP_INT_MAX, [], null] as $invalidPolicy) {
+            $pixelPolicy = $invalidPolicy;
+            freshAto();
+            $before = count($calls);
+            $beforeEditors = $GLOBALS['ato_editor_count'];
+            $invalidUrl = Timber\ImageHelper::resize(
+                home_url('/ato-unified-uploads/source-policy-' . count($calls) . '.png'),
+                200,
+                100
+            );
+            $invalidTarget = basename(recipeAto($invalidUrl)['target']);
+            verifyAto(
+                imageAto($invalidUrl) === null
+                && requestsAto($calls, $before) === [['GET', $invalidTarget, 404]]
+                && $GLOBALS['ato_editor_count'] === $beforeEditors
+                && glob($directory . '/ask-the-origin-*') === [],
+                'disabled, oversized or malformed pixel policy fails closed after the target 404'
+            );
+        }
+        $pixelPolicy = PHP_INT_MAX;
+        $numericErrors = [];
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Warnings fail numeric policy checks.
+        set_error_handler($numericErrorHandler);
+        try {
+            verifyAto(
+                $pixelMethod->invoke($adapter) === null && $numericErrors === [],
+                'PHP_INT_MAX cannot raise the non-filterable generation ceiling'
+            );
+        } finally {
+            restore_error_handler();
+        }
+
+        $pixelPolicy = 320 * 160;
+        freshAto();
+        $before = count($calls);
+        $beforeEditors = $GLOBALS['ato_editor_count'];
+        $overUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-policy-explicit.png'),
+            321,
+            160
+        );
+        $overTarget = basename(recipeAto($overUrl)['target']);
+        verifyAto(
+            imageAto($overUrl) === null
+            && requestsAto($calls, $before) === [['GET', $overTarget, 404]]
+            && $GLOBALS['ato_editor_count'] === $beforeEditors
+            && glob($directory . '/ask-the-origin-*') === [],
+            'explicit over-policy output stops after target 404 before source, editor and staging'
+        );
+
+        foreach ([(string) PHP_INT_MAX, '9223372036854775807.0', '9.223372036854775807e18'] as $extremeWidth) {
+            freshAto();
+            $before = count($calls);
+            $numericErrors = [];
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Warnings fail numeric request checks.
+            set_error_handler($numericErrorHandler);
+            try {
+                $extremeUrl = Timber\ImageHelper::resize(
+                    home_url('/ato-unified-uploads/source-policy-extreme-' . count($calls) . '.png'),
+                    $extremeWidth,
+                    '1'
+                );
+                $extremeTarget = basename(recipeAto($extremeUrl)['target']);
+                verifyAto(
+                    imageAto($extremeUrl) === null
+                    && requestsAto($calls, $before) === [['GET', $extremeTarget, 404]]
+                    && $numericErrors === [],
+                    'extreme numeric spelling fails policy normalization without warnings or source retrieval'
+                );
+            } finally {
+                restore_error_handler();
+            }
+        }
+
+        $signedUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-policy-signed.png'),
+            200,
+            100
+        );
+        $pixelPolicy = 0;
+        freshAto();
+        $before = count($calls);
+        verifyAto(
+            imageAto($signedUrl) === null && count($calls) === $before + 1,
+            'a previously signed URL is blocked at execution after generation policy is lowered'
+        );
+        $pixelPolicy = 320 * 160;
+        freshAto();
+        verifyAto(
+            imageSizeAto($signedUrl) === [200, 100],
+            'restoring generation policy permits the same unchanged signed URL again'
+        );
+
+        $pixelPolicy = 320 * 160;
+        freshAto();
+        $beforeEditors = $GLOBALS['ato_editor_count'];
+        $inferredExact = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-inferred-exact.png'),
+            320,
+            0,
+            false
+        );
+        verifyAto(
+            imageSizeAto($inferredExact) === [320, 160]
+            && $GLOBALS['ato_editor_count'] === $beforeEditors + 1,
+            'zero-axis inference accepts the exact output and source pixel boundary'
+        );
+
+        freshAto();
+        $before = count($calls);
+        $beforeEditors = $GLOBALS['ato_editor_count'];
+        $inferredOver = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-inferred-over.png'),
+            321,
+            0,
+            false
+        );
+        $inferredTarget = basename(recipeAto($inferredOver)['target']);
+        verifyAto(
+            imageAto($inferredOver) === null
+            && requestsAto($calls, $before) === [
+                ['GET', $inferredTarget, 404],
+                ['GET', 'source-inferred-over.png', 200],
+            ]
+            && $GLOBALS['ato_editor_count'] === $beforeEditors
+            && glob($directory . '/ask-the-origin-*') === [],
+            'over-budget inferred output requests target then source and stops before editor and staging'
+        );
+
+        $overSource = imagecreatetruecolor(321, 160);
+        imagefill($overSource, 0, 0, imagecolorallocate($overSource, 20, 30, 180));
+        ob_start();
+        imagepng($overSource);
+        $body = ob_get_clean();
+        imagedestroy($overSource);
+        freshAto();
+        $before = count($calls);
+        $beforeEditors = $GLOBALS['ato_editor_count'];
+        $sourceOverUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-area-over.png'),
+            100,
+            50
+        );
+        $sourceOverTarget = basename(recipeAto($sourceOverUrl)['target']);
+        verifyAto(
+            imageAto($sourceOverUrl) === null
+            && requestsAto($calls, $before) === [
+                ['GET', $sourceOverTarget, 404],
+                ['GET', 'source-area-over.png', 200],
+            ]
+            && $GLOBALS['ato_editor_count'] === $beforeEditors
+            && glob($directory . '/ask-the-origin-*') === [],
+            'an oversized source requests target then source and stops before editor and staging'
+        );
+    } finally {
+        $body = $png;
+        $derivativeStatus = 404;
+        remove_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+        remove_filter('ask_the_origin_timber_pixel_limit', $pixelFilter, PHP_INT_MAX);
+        freshAto();
+    }
+
+    $outputDimensionsMethod = new ReflectionMethod(Adapter::class, 'outputDimensions');
+    $numericErrors = [];
+    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Warnings fail inference checks.
+    set_error_handler($numericErrorHandler);
+    try {
+        verifyAto(
+            $outputDimensionsMethod->invoke(
+                $adapter,
+                ['width' => 0, 'height' => 192.49999999999989],
+                3,
+                7
+            ) === [82, 193]
+            && $outputDimensionsMethod->invoke(
+                $adapter,
+                ['width' => 189.99999999999929, 'height' => 0],
+                4,
+                3
+            ) === [190, 143]
+            && $numericErrors === [],
+            'dimension inference preserves Timber floating operation order at inverse rounding boundaries'
+        );
+    } finally {
+        restore_error_handler();
+    }
+
+    /** Replace the reusable source pathname while the editor opens its request-owned snapshot. */
+    // phpcs:ignore PSR1.Classes.ClassDeclaration.MultipleClasses -- CLI-only image-editor fixture.
+    class AtoReplacingSourceEditor extends WP_Image_Editor_GD
+    {
+        public function __construct($file)
+        {
+            ++$GLOBALS['ato_replacing_editor_count'];
+            $source = $GLOBALS['ato_replace_source_path'];
+            $old = $source . '.opened';
+            $filesystem = $GLOBALS['ato_fixture_filesystem'];
+            $GLOBALS['ato_editor_received_snapshot'] = $file !== $source && is_readable($file)
+                && (fileperms($file) & 0777) === 0400;
+            $GLOBALS['ato_editor_snapshot_path'] = $file;
+            $GLOBALS['ato_source_replaced'] = $filesystem->move($source, $old, true)
+                && $filesystem->put_contents($source, $GLOBALS['ato_replacement_source'], 0600);
+            parent::__construct($file);
+        }
+    }
+    $replacementImage = imagecreatetruecolor(100, 300);
+    imagefill($replacementImage, 0, 0, imagecolorallocate($replacementImage, 10, 160, 80));
+    ob_start();
+    imagepng($replacementImage);
+    $GLOBALS['ato_replacement_source'] = ob_get_clean();
+    imagedestroy($replacementImage);
+    $GLOBALS['ato_fixture_filesystem'] = $fixtureFilesystem;
+    $GLOBALS['ato_replacing_editor_count'] = 0;
+    $GLOBALS['ato_editor_received_snapshot'] = false;
+    $GLOBALS['ato_source_replaced'] = false;
+    $snapshotSource = 'source-snapshot-race.png';
+    $snapshotProxy = freshAto();
+    $remoteIdentityMethod = new ReflectionMethod($snapshotProxy, 'remoteIdentity');
+    $snapshotIdentity = $remoteIdentityMethod->invoke($snapshotProxy, $snapshotSource, 'image/png');
+    $GLOBALS['ato_replace_source_path'] = $directory . '/'
+        . hash('sha256', serialize(['ask-the-origin', $snapshotIdentity['key']])) . '.png';
+    $replacingEditorFilter = static fn() => [AtoReplacingSourceEditor::class];
+    add_filter('wp_image_editors', $replacingEditorFilter, PHP_INT_MAX);
+    try {
+        $body = $png;
+        $snapshotUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/' . $snapshotSource),
+            200,
+            0,
+            false
+        );
+        verifyAto(
+            imageSizeAto($snapshotUrl) === [200, 100]
+            && $GLOBALS['ato_replacing_editor_count'] === 1
+            && $GLOBALS['ato_editor_received_snapshot']
+            && !file_exists($GLOBALS['ato_editor_snapshot_path'])
+            && $GLOBALS['ato_source_replaced'],
+            'preflight and native decode use the same snapshot when the reusable source path is replaced'
+        );
+    } finally {
+        remove_filter('wp_image_editors', $replacingEditorFilter, PHP_INT_MAX);
+        unset(
+            $GLOBALS['ato_fixture_filesystem'],
+            $GLOBALS['ato_replacement_source'],
+            $GLOBALS['ato_replace_source_path'],
+            $GLOBALS['ato_editor_snapshot_path']
+        );
+        $body = $png;
+        freshAto();
+    }
+
+    $thinImage = imagecreatetruecolor(1000, 1);
+    ob_start();
+    imagepng($thinImage);
+    $body = ob_get_clean();
+    imagedestroy($thinImage);
+    add_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+    try {
+        freshAto();
+        $thinUrl = Timber\ImageHelper::resize(home_url('/ato-unified-uploads/source-thin.png'), 100, 0, false);
+        verifyAto(imageSizeAto($thinUrl) === [100, 1], 'no-crop static resize keeps a one-pixel inferred axis');
+    } finally {
+        remove_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+        $body = $png;
+        freshAto();
+    }
+
+    $dimensionCases = [
+        [0, 81, 162, 81],
+        [161, 0, 161, 81],
+        [320, 160, 320, 160],
+        [401, 201, 401, 201],
+        [101.6, 50.6, 102, 51],
+    ];
     foreach ($dimensionCases as [$w, $h, $ew, $eh]) {
         freshAto();
         $dimensionUrl = Timber\ImageHelper::resize(home_url('/ato-unified-uploads/source.png'), $w, $h, false);
@@ -892,10 +1239,107 @@ try {
         verifyAto($reader !== null, 'native crop position remains supported: ' . $crop);
         $reader?->close();
     }
+
+    /** Pad an otherwise native image output to a controlled byte boundary. */
+    // phpcs:ignore PSR1.Classes.ClassDeclaration.MultipleClasses -- CLI-only image-editor fixture.
+    class AtoSizedOutputEditor extends WP_Image_Editor_GD
+    {
+        public function __construct($file)
+        {
+            ++$GLOBALS['ato_sized_editor_count'];
+            parent::__construct($file);
+        }
+
+        public function save($destfilename = null, $mime_type = null)
+        {
+            $result = parent::save($destfilename, $mime_type);
+            if (is_wp_error($result)) {
+                return $result;
+            }
+            $current = filesize($result['path']);
+            $padding = $GLOBALS['ato_sized_output_bytes'] - $current;
+            if ($padding > 0) {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Controlled test editor appends to its own native output.
+                $handle = fopen($result['path'], 'ab');
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Controlled test editor pads its own native output.
+                fwrite($handle, str_repeat("\0", $padding));
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the controlled test editor output.
+                fclose($handle);
+            }
+            clearstatcache(true, $result['path']);
+            $GLOBALS['ato_actual_output_bytes'] = filesize($result['path']);
+            return $result;
+        }
+    }
+    $GLOBALS['ato_sized_editor_count'] = 0;
+    $GLOBALS['ato_sized_output_bytes'] = 65536;
+    $outputByteLimit = 65536;
+    $outputLimitFilter = static function ($default) use (&$outputByteLimit) {
+        return $outputByteLimit;
+    };
+    $sizedEditorFilter = static fn() => [AtoSizedOutputEditor::class];
+    add_filter('upload_size_limit', $outputLimitFilter, PHP_INT_MAX);
+    add_filter('wp_image_editors', $sizedEditorFilter, PHP_INT_MAX);
+    try {
+        $body = $png;
+        freshAto();
+        $exactByteUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-output-exact.png'),
+            120,
+            60
+        );
+        $exactByteReader = imageAto($exactByteUrl);
+        verifyAto(
+            $exactByteReader !== null && $exactByteReader->size === $outputByteLimit
+            && $GLOBALS['ato_sized_editor_count'] === 1,
+            'generated output at the exact current byte cap is published after the editor runs'
+        );
+        $exactByteReader?->close();
+
+        $GLOBALS['ato_sized_output_bytes'] = $outputByteLimit + 1;
+        freshAto();
+        $beforeEditors = $GLOBALS['ato_sized_editor_count'];
+        $overByteUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-output-over.png'),
+            121,
+            61
+        );
+        $target = recipeAto($overByteUrl)['target'];
+        $cacheKey = $remoteIdentityMethod->invoke($snapshotProxy, $target, 'image/png')['key'];
+        $cacheEntry = $directory . '/' . (new ReflectionMethod(FileCache::class, 'identity'))->invoke(
+            new FileCache('png'),
+            $cacheKey
+        );
+        verifyAto(
+            imageAto($overByteUrl) === null
+            && $GLOBALS['ato_sized_editor_count'] === $beforeEditors + 1
+            && $GLOBALS['ato_actual_output_bytes'] === $outputByteLimit + 1
+            && !file_exists($cacheEntry)
+            && glob($directory . '/ask-the-origin-*') === [],
+            'generated output at cap plus one is rejected after editing without publication or staging residue'
+        );
+
+        $GLOBALS['ato_sized_output_bytes'] = $outputByteLimit;
+        freshAto();
+        $beforeEditors = $GLOBALS['ato_sized_editor_count'];
+        verifyAto(
+            imageSizeAto($overByteUrl) === [121, 61]
+            && $GLOBALS['ato_sized_editor_count'] === $beforeEditors + 1,
+            'a valid retry regenerates cap-plus-one output instead of reusing a rejected cache entry'
+        );
+    } finally {
+        remove_filter('wp_image_editors', $sizedEditorFilter, PHP_INT_MAX);
+        remove_filter('upload_size_limit', $outputLimitFilter, PHP_INT_MAX);
+        unset(
+            $GLOBALS['ato_sized_editor_count'],
+            $GLOBALS['ato_sized_output_bytes'],
+            $GLOBALS['ato_actual_output_bytes']
+        );
+        freshAto();
+    }
     $probeFile = TemporaryFile::create();
     verifyAto($fixtureFilesystem->put_contents($probeFile, 'review', 0600), 'private reader probe is written');
     $probeReader = MediaFile::open($probeFile, 'image/png');
-    $adapter = (new ReflectionClass(Adapter::class))->newInstanceWithoutConstructor();
     // This deliberately non-removable buffer lasts until this isolated CLI process exits.
     ob_start(null, 0, PHP_OUTPUT_HANDLER_CLEANABLE | PHP_OUTPUT_HANDLER_FLUSHABLE);
     $upperRequest = requestAto(str_replace('/timber/resize/', '/TIMBER/RESIZE/', $url));
@@ -943,6 +1387,103 @@ try {
         glob($directory . '/ask-the-origin-*') === [],
         'unexpected editor output leaves no staging siblings behind'
     );
+    $gifFramesMethod = new ReflectionMethod(Adapter::class, 'gifFrames');
+    $exactFrameGif = TemporaryFile::create('gif');
+    $overFrameGif = TemporaryFile::create('gif');
+    $exactWorkGif = TemporaryFile::create('gif');
+    $overWorkGif = TemporaryFile::create('gif');
+    verifyAto(
+        is_string($exactFrameGif) && is_string($overFrameGif)
+        && is_string($exactWorkGif) && is_string($overWorkGif),
+        'compact GIF parser-limit fixtures are allocated privately'
+    );
+    verifyAto(
+        $fixtureFilesystem->put_contents($exactFrameGif, gifAto(2560), 0600)
+        && $fixtureFilesystem->put_contents($overFrameGif, gifAto(2561), 0600)
+        && $fixtureFilesystem->put_contents($exactWorkGif, gifAto(1, 5119, false, true), 0600)
+        && $fixtureFilesystem->put_contents($overWorkGif, gifAto(1, 5119, true, true), 0600),
+        'compact GIF frame and structural-work boundaries are written'
+    );
+    verifyAto(
+        $gifFramesMethod->invoke($adapter, $exactFrameGif, 1, 1, 2560 * 2560) === 2560
+        && $gifFramesMethod->invoke($adapter, $overFrameGif, 1, 1, 2560 * 2560) === null,
+        'GIF frame ceiling accepts exactly 2560 descriptors and rejects one more'
+    );
+    verifyAto(
+        $gifFramesMethod->invoke($adapter, $exactWorkGif, 1, 1, 2560 * 2560) === 1
+        && $gifFramesMethod->invoke($adapter, $overWorkGif, 1, 1, 2560 * 2560) === null,
+        'GIF parser accepts exactly 10240 structural steps and rejects one more'
+    );
+    $body = $fixtureFilesystem->get_contents($overFrameGif);
+    freshAto();
+    add_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+    try {
+        $before = count($calls);
+        $beforeEditors = $GLOBALS['ato_editor_count'];
+        $overFrameUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-gif-frame-cap.gif'),
+            1,
+            1
+        );
+        $overFrameTarget = basename(recipeAto($overFrameUrl)['target']);
+        verifyAto(
+            imageAto($overFrameUrl) === null
+            && requestsAto($calls, $before) === [
+                ['GET', $overFrameTarget, 404],
+                ['GET', 'source-gif-frame-cap.gif', 200],
+            ]
+            && $GLOBALS['ato_editor_count'] === $beforeEditors,
+            'a GIF one frame over the ceiling fails before editor construction'
+        );
+
+        $body = $fixtureFilesystem->get_contents($overWorkGif);
+        freshAto();
+        $beforeEditors = $GLOBALS['ato_editor_count'];
+        $overWorkUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-gif-work-cap.gif'),
+            1,
+            1
+        );
+        verifyAto(
+            imageAto($overWorkUrl) === null
+            && $GLOBALS['ato_editor_count'] === $beforeEditors,
+            'a GIF one structural step over the ceiling fails before editor construction'
+        );
+
+        $body = gifAto(2);
+        $mismatchProbe = TemporaryFile::create('gif');
+        verifyAto(
+            $fixtureFilesystem->put_contents($mismatchProbe, $body, 0600)
+            && $gifFramesMethod->invoke($adapter, $mismatchProbe, 1, 1, 2560 * 2560) === 2
+            && !Timber\ImageHelper::is_animated_gif($mismatchProbe),
+            'multiple descriptors without Timber graphics-control signatures remain structurally budgeted but static'
+        );
+        TemporaryFile::remove($mismatchProbe);
+        freshAto();
+        $beforeEditors = $GLOBALS['ato_editor_count'];
+        $mismatchUrl = Timber\ImageHelper::resize(
+            home_url('/ato-unified-uploads/source-gif-detector-mismatch.gif'),
+            2,
+            2
+        );
+        $mismatchReader = imageAto($mismatchUrl);
+        $mismatchPath = $mismatchReader === null ? '' : stream_get_meta_data($mismatchReader->stream)['uri'];
+        verifyAto(
+            $mismatchReader !== null
+            && $GLOBALS['ato_editor_count'] === $beforeEditors + 1
+            && $gifFramesMethod->invoke($adapter, $mismatchPath, 2, 2, 2560 * 2560) === 1,
+            'Timber static GIF execution emits and validates one frame despite multiple source descriptors'
+        );
+        $mismatchReader?->close();
+    } finally {
+        remove_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+        foreach ([$exactFrameGif, $overFrameGif, $exactWorkGif, $overWorkGif] as $gifFixture) {
+            TemporaryFile::remove($gifFixture);
+        }
+        $body = $png;
+        freshAto();
+    }
+
     if (class_exists(Imagick::class)) {
         $animation = new Imagick();
         foreach (['red', 'blue'] as $color) {
@@ -953,24 +1494,177 @@ try {
             $animation->addImage($frame);
         }
         $animation->setImageFormat('gif');
-        $body = $animation->getImagesBlob();
-        freshAto();
-        $gifUrl = Timber\ImageHelper::resize(home_url('/ato-unified-uploads/source.gif'), 200, 100);
-        $gifReader = imageAto($gifUrl);
-        verifyAto($gifReader !== null, 'native GIF generation has a correctly suffixed cached source');
-        $gif = new Imagick(stream_get_meta_data($gifReader->stream)['uri']);
-        verifyAto(
-            $gif->getNumberImages() === 2 && $gif->getImageWidth() === 200 && $gif->getImageHeight() === 100,
-            'native animated GIF retains both resized frames'
-        );
-        $gifReader->close();
-        foreach ([[0,81,162,81],[161,0,161,81],[101.6,50.6,101,50]] as [$w,$h,$ew,$eh]) {
+        $gifBody = $animation->getImagesBlob();
+        $body = $gifBody;
+        $gifPixelPolicy = 320 * 160 * 2;
+        $gifPixelFilter = static function ($default) use (&$gifPixelPolicy) {
+            return $gifPixelPolicy;
+        };
+        add_filter('ask_the_origin_timber_pixel_limit', $gifPixelFilter, PHP_INT_MAX);
+        try {
             freshAto();
-            $dimensionUrl = Timber\ImageHelper::resize(home_url('/ato-unified-uploads/source.gif'), $w, $h);
+            $gifUrl = Timber\ImageHelper::resize(home_url('/ato-unified-uploads/source.gif'), 200, 100);
+            $gifReader = imageAto($gifUrl);
+            verifyAto($gifReader !== null, 'native GIF generation accepts its exact source aggregate budget');
+            $gif = new Imagick(stream_get_meta_data($gifReader->stream)['uri']);
             verifyAto(
-                imageSizeAto($dimensionUrl) === [$ew, $eh],
-                'native animated GIF preserves inference and integer coercion'
+                $gif->getNumberImages() === 2 && $gif->getImageWidth() === 200 && $gif->getImageHeight() === 100,
+                'structurally validated animated GIF generation retains both resized frames'
             );
+            $gifReader->close();
+
+            add_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+            $gifPixelPolicy = 320 * 160 * 2 - 1;
+            freshAto();
+            $before = count($calls);
+            $beforeEditors = $GLOBALS['ato_editor_count'];
+            $overGifUrl = Timber\ImageHelper::resize(
+                home_url('/ato-unified-uploads/source-gif-aggregate-over.gif'),
+                200,
+                100
+            );
+            verifyAto(
+                imageAto($overGifUrl) === null && count($calls) === $before + 2
+                && $GLOBALS['ato_editor_count'] === $beforeEditors
+                && glob($directory . '/ask-the-origin-*') === [],
+                'animated GIF aggregate one pixel over budget is rejected before editor and staging'
+            );
+
+            $gifPixelPolicy = 320 * 160 * 2;
+            $body = substr($gifBody, 0, -1);
+            freshAto();
+            $beforeEditors = $GLOBALS['ato_editor_count'];
+            $truncatedGifUrl = Timber\ImageHelper::resize(
+                home_url('/ato-unified-uploads/source-gif-truncated.gif'),
+                200,
+                100
+            );
+            verifyAto(
+                imageAto($truncatedGifUrl) === null
+                && $GLOBALS['ato_editor_count'] === $beforeEditors
+                && glob($directory . '/ask-the-origin-*') === [],
+                'a truncated GIF block stream is rejected before Imagick or editor construction'
+            );
+
+            $extensionOffset = strpos($gifBody, "\x21\xf9");
+            verifyAto($extensionOffset !== false, 'animated GIF fixture contains a graphics-control extension');
+            $body = $gifBody;
+            $body[$extensionOffset + 1] = "\xf8";
+            freshAto();
+            $beforeEditors = $GLOBALS['ato_editor_count'];
+            $malformedGifUrl = Timber\ImageHelper::resize(
+                home_url('/ato-unified-uploads/source-gif-malformed.gif'),
+                200,
+                100
+            );
+            verifyAto(
+                imageAto($malformedGifUrl) === null
+                && $GLOBALS['ato_editor_count'] === $beforeEditors
+                && glob($directory . '/ask-the-origin-*') === [],
+                'an unknown malformed GIF extension is rejected before Imagick or editor construction'
+            );
+            remove_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+
+            $body = $gifBody;
+            foreach ([[0,81,162,81],[161,0,161,81],[101.6,50.6,101,50]] as [$w,$h,$ew,$eh]) {
+                freshAto();
+                $dimensionUrl = Timber\ImageHelper::resize(home_url('/ato-unified-uploads/source.gif'), $w, $h);
+                verifyAto(
+                    imageSizeAto($dimensionUrl) === [$ew, $eh],
+                    'native animated GIF preserves inference and integer coercion'
+                );
+            }
+
+            $croppedHeight = str_starts_with(Timber\Timber::$version, '1.') ? 67 : 64;
+            $cases = [[300, 200, 101.6, false, 67], [30, 20, 101, 'default', $croppedHeight]];
+            foreach ($cases as [$sw, $sh, $w, $crop, $eh]) {
+                $gifPixelPolicy = $sw === 30 ? 14000 : $sw * $sh * 2;
+                $fixture = new Imagick();
+                foreach (['red', 'blue'] as $color) {
+                    $frame = new Imagick();
+                    $frame->newImage($sw, $sh, $color, 'gif');
+                    $frame->setImageDelay(20);
+                    $fixture->addImage($frame);
+                }
+                $body = $fixture->getImagesBlob();
+                freshAto();
+                $source = home_url('/ato-unified-uploads/source-inferred-' . $sw . '.gif');
+                $url = Timber\ImageHelper::resize($source, $w, 0, $crop);
+                $actual = imageSizeAto($url);
+                verifyAto(
+                    $actual === [(int) $w, $eh],
+                    "animated {$sw}x{$sh} thumbnail infers height after native crop: " . wp_json_encode($actual)
+                );
+            }
+
+            $thirdFrame = new Imagick();
+            $thirdFrame->newImage(320, 160, 'green');
+            $thirdFrame->setImageFormat('gif');
+            $thirdFrame->setImageDelay(20);
+            $animation->addImage($thirdFrame);
+            $animation->setImageFormat('gif');
+            $body = $animation->getImagesBlob();
+            $gifPixelPolicy = 320 * 160 * 3;
+            freshAto();
+            $manyGifUrl = Timber\ImageHelper::resize(
+                home_url('/ato-unified-uploads/source-gif-many.gif'),
+                100,
+                50
+            );
+            $manyGifReader = imageAto($manyGifUrl);
+            $manyGif = $manyGifReader === null
+                ? null
+                : new Imagick(stream_get_meta_data($manyGifReader->stream)['uri']);
+            verifyAto(
+                $manyGifReader !== null && $manyGif->getNumberImages() === 3,
+                'structural frame counting preserves a safe many-frame GIF'
+            );
+            $manyGifReader?->close();
+
+            $singleFrame = new Imagick();
+            $singleFrame->newImage(320, 160, 'orange');
+            $singleFrame->setImageFormat('gif');
+            $body = $singleFrame->getImagesBlob();
+            $gifPixelPolicy = 320 * 160;
+            freshAto();
+            $singleGifUrl = Timber\ImageHelper::resize(
+                home_url('/ato-unified-uploads/source-gif-single.gif'),
+                100,
+                50
+            );
+            $singleGifReader = imageAto($singleGifUrl);
+            verifyAto($singleGifReader !== null, 'a structurally valid one-frame GIF remains supported');
+            $singleGifReader?->close();
+
+            // This suite runs in its own process; after exercising animation, select Timber's no-Imagick path.
+            define('TEST_NO_IMAGICK', true);
+            $body = $gifBody;
+            $gifPixelPolicy = 320 * 160 * 2;
+            add_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+            freshAto();
+            $staticGifSource = home_url('/ato-unified-uploads/source-gif-gd-fallback.gif');
+            $staticGifUrl = Timber\ImageHelper::resize($staticGifSource, 100, 70);
+            $staticGifReader = imageAto($staticGifUrl);
+            $staticGifSize = $staticGifReader === null ? false : wp_getimagesize(
+                stream_get_meta_data($staticGifReader->stream)['uri']
+            );
+            verifyAto(
+                $staticGifSize !== false && [$staticGifSize[0], $staticGifSize[1]] === [100, 70]
+                && $gifFramesMethod->invoke(
+                    $adapter,
+                    stream_get_meta_data($staticGifReader->stream)['uri'],
+                    100,
+                    70,
+                    $gifPixelPolicy
+                ) === 1,
+                'an animated GIF still uses the native one-frame GD fallback without Imagick'
+            );
+            $staticGifReader?->close();
+        } finally {
+            remove_filter('wp_image_editors', $countingEditorFilter, PHP_INT_MAX);
+            remove_filter('ask_the_origin_timber_pixel_limit', $gifPixelFilter, PHP_INT_MAX);
+            $body = $png;
+            freshAto();
         }
     }
     $owned = TemporaryFile::create();

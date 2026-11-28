@@ -102,6 +102,28 @@ function requestAto($url, $method = 'GET')
     $request->set_query_params(recipeAto($url));
     return $request;
 }
+/** Reduce intercepted HTTP calls to the method, filename and status contracts under test. */
+function requestsAto($calls, $offset)
+{
+    return array_map(
+        static fn($call) => [$call[0], $call[1], $call[2]],
+        array_slice($calls, $offset)
+    );
+}
+/** Build a compact structurally valid 1x1 GIF with optional descriptors and empty comments. */
+function gifAto($frames = 1, $comments = 0, $graphicsControl = false, $emptyImageData = false)
+{
+    $gif = "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\x00";
+    $gif .= str_repeat("\x21\xfe\x00", $comments);
+    $descriptor = "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02";
+    $descriptor .= $emptyImageData ? "\x00" : "\x01\x4c\x00";
+    $control = "\x21\xf9\x04\x00\x00\x00\x00\x00";
+    for ($frame = 0; $frame < $frames; ++$frame) {
+        $gif .= $graphicsControl ? $control : '';
+        $gif .= $descriptor;
+    }
+    return $gif . "\x3b";
+}
 /** Dispatch permissions and the route callback without emitting an HTTP response. */
 function imageAto($url, &$expires = null, $method = 'GET')
 {
@@ -176,7 +198,9 @@ $httpFilter = static function (
         'auth-plain.png',
         'auth-password-only.png',
     ];
-    $isOriginal = in_array($name, $originals, true) || str_starts_with($name, 'limit-');
+    $isOriginal = in_array($name, $originals, true)
+        || (str_starts_with($name, 'source-') && !str_contains($name, '-c-'))
+        || str_starts_with($name, 'limit-');
     $code = $isOriginal ? $status : $derivativeStatus;
     $calls[] = [$args['method'], $name, $code, $args, $url];
     if ($code === 'error') {

@@ -3,7 +3,7 @@ Contributors: timohubois
 Tags: uploads, development, media, proxy
 Requires at least: 7.0
 Tested up to: 7.1
-Stable tag: 1.1.2
+Stable tag: 1.1.3
 Requires PHP: 8.3
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
@@ -64,7 +64,11 @@ If the source is unavailable, local files and fresh cached files still work. Exp
 
 The plugin integrates with [Timber](https://github.com/timber/timber) 1 and 2, including Twig's `resize` filter, and [Flynt](https://github.com/flyntwp/flynt)'s `resizeDynamic` calls.
 
-When the local original and derivative are missing, supported resizes return signed image URLs. The image request retrieves the remote derivative or, only after a remote 404, downloads the original and resizes it with Timber. Existing local files retain native behavior.
+When the local original and derivative are missing, supported resizes return signed image URLs. If there is no local or fresh cached derivative, the image request tries the exact remote derivative. Only a confirmed 404 allows local fallback generation. The generation budget does not apply to existing derivatives.
+
+Local fallback caps the source and output at 6,553,600 pixels each (2560 * 2560). For GIFs, canvas pixels are counted across frames, with additional limits on frame count and structural parsing. Generated files must fit the current WordPress maximum upload size before they can be cached.
+
+The `ask_the_origin_timber_pixel_limit` filter can lower the pixel budget for the current site or disable generation with an integer `0`. Previously signed URLs are evaluated against the current policy when they need local generation.
 
 The resizing integration requires `allow_url_fopen` and REST API access. Forced resizing, Retina generation from missing originals, SVG transformations, custom Resize subclasses, arbitrary transformation chains, and Flynt's separate on-demand generation mode are not supported. Filters applied only during template rendering do not carry over to the image request.
 
@@ -135,6 +139,10 @@ Report issues or contribute on [GitHub](https://github.com/timohubois/ask-the-or
 
 == Changelog ==
 
+= 1.1.3 =
+* Bound remote downloads using the WordPress maximum upload size and limit local Timber fallback generation.
+* Require HTTPS for Basic Auth and keep saved passwords out of the settings form.
+
 = 1.1.2 =
 * Fix a toolbar nonce field collision that prevented native Classic Editor autosaves for users who can manage settings.
 
@@ -142,3 +150,8 @@ Report issues or contribute on [GitHub](https://github.com/timohubois/ask-the-or
 * Fix the Media toolbar icon and its alignment on WordPress 7.2 while keeping compatibility with older supported WordPress versions.
 
 See [earlier releases](https://github.com/timohubois/ask-the-origin-remote-media-proxy/releases) for older changes.
+
+== Upgrade Notice ==
+
+= 1.1.3 =
+If your origin uses HTTP with Basic Auth, switch it to HTTPS or remove the Basic Auth username to continue with unauthenticated HTTP.

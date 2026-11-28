@@ -26,6 +26,15 @@ final class Timber
     /** Integration-specific operation, also bound into the recipe signature. */
     private const string REST_ROUTE = 'timber/resize';
 
+    /** Non-filterable safety ceiling, based on Core's default 2560-pixel big-image dimensions. */
+    private const int DEFAULT_PIXEL_LIMIT = 2560 * 2560;
+
+    /** Independent GIF frame ceiling, based on Core's default 2560-pixel dimension. */
+    private const int MAX_GIF_FRAMES = 2560;
+
+    /** Bound structural GIF parsing even when blocks contain little or no data. */
+    private const int MAX_GIF_STRUCTURE_STEPS = 4 * 2560;
+
     /**
      * Synthetic file metadata lives only as long as its Resize operation, never across requests.
      *
@@ -519,42 +528,115 @@ final class Timber
         if ($remote !== null || !$missing) {
             return $remote;
         }
-        // Only signature-validated instructions reach native image processing.
+        // Resolve the current site's generation policy only after the authoritative derivative is confirmed missing.
+        $pixelLimit = $this->pixelLimit();
+        if ($pixelLimit === null || !$this->explicitOutputFits($recipe, $type, $pixelLimit)) {
+            return null;
+        }
+        // Only signature-validated instructions within the current policy reach source retrieval.
         $reader = $proxy->openUpload($source, $missing, $sourceExpiresAt);
         if ($reader === null) {
             return null;
         }
+        $inputSnapshot = null;
         $output = null;
         try {
-            $input = stream_get_meta_data($reader->stream)['uri'] ?? null;
-            $output = $proxy->stageUpload($target);
-            if ($output === null || !is_string($input)) {
+            $byteLimit = wp_max_upload_size();
+            $extension = strtolower(pathinfo($source, PATHINFO_EXTENSION));
+            if (!is_int($byteLimit) || $byteLimit < 1 || $byteLimit === PHP_INT_MAX) {
                 return null;
             }
-            $original = wp_getimagesize($input);
+            // Freeze the opened inode before any inspection. The cache pathname may be replaced concurrently.
+            $inputSnapshot = $this->sourceSnapshot($reader, $extension, $byteLimit);
+            if ($inputSnapshot === null) {
+                return null;
+            }
+            $original = wp_getimagesize($inputSnapshot);
             if (
                 !is_array($original) || ($original['mime'] ?? null) !== $type
-                || min($original[0], $original[1]) < 1
+                || !is_int($original[0]) || !is_int($original[1])
+                || !$this->fitsPixelLimit($original[0], $original[1], 1, $pixelLimit)
             ) {
                 return null;
             }
+            $expected = $this->outputDimensions($recipe, $original[0], $original[1]);
+            $animatedOutput = null;
+            $frames = 1;
+            if ($type === 'image/gif') {
+                $frames = $this->gifFrames($inputSnapshot, $original[0], $original[1], $pixelLimit, $firstFrame);
+                if ($frames === null) {
+                    return null;
+                }
+                // Core GD uses the canvas; Core Imagick can report the first frame's raster size.
+                // Timber can fall back to the static editor even if it detected animation.
+                $frameOutput = $this->outputDimensions($recipe, $firstFrame[0], $firstFrame[1]);
+                if (
+                    $frameOutput === null || !$this->fitsPixelLimit($frameOutput[0], $frameOutput[1], 1, $pixelLimit)
+                ) {
+                    return null;
+                }
+                if (
+                    class_exists(\Imagick::class) && !(defined('TEST_NO_IMAGICK') && TEST_NO_IMAGICK)
+                    && ImageHelper::is_animated_gif($inputSnapshot)
+                ) {
+                    $animatedOutput = [];
+                    foreach ([[$original[0], $original[1]], $firstFrame] as [$width, $height]) {
+                        $dimensions = $this->animatedDimensions($recipe, $width, $height);
+                        if (
+                            $dimensions === null
+                            || !$this->fitsPixelLimit($dimensions[0], $dimensions[1], $frames, $pixelLimit)
+                        ) {
+                            return null;
+                        }
+                        $animatedOutput[] = $dimensions;
+                    }
+                }
+            }
+            if ($expected === null || !$this->fitsPixelLimit($expected[0], $expected[1], 1, $pixelLimit)) {
+                return null;
+            }
+            // Allocate editor staging only after source and inferred output dimensions pass policy.
+            $output = $proxy->stageUpload($target);
+            if ($output === null) {
+                return null;
+            }
             $operation = new Resize($recipe['width'], $recipe['height'], $recipe['crop']);
-            if (!$operation->run($input, $output)) {
+            if (!$operation->run($inputSnapshot, $output)) {
+                return null;
+            }
+            // Editors have already written at this point. Validate their owned bytes before publication.
+            $byteLimit = wp_max_upload_size();
+            clearstatcache(true, $output);
+            $outputStat = TemporaryFile::owns($output) ? @lstat($output) : false;
+            if (
+                !is_int($byteLimit) || $byteLimit < 1 || $byteLimit === PHP_INT_MAX
+                || !is_array($outputStat) || ($outputStat['mode'] & 0170077) !== 0100000
+                || $outputStat['nlink'] !== 1 || $outputStat['size'] < 1 || $outputStat['size'] > $byteLimit
+                || !is_readable($output)
+            ) {
                 return null;
             }
             // Native Timber can ignore a crop error and save the original despite reporting success.
             $image = wp_getimagesize($output);
-            if (!is_array($image) || ($image['mime'] ?? null) !== $type || min($image[0], $image[1]) < 1) {
+            if (
+                !is_array($image) || ($image['mime'] ?? null) !== $type
+                || !is_int($image[0]) || !is_int($image[1])
+                || !$this->fitsPixelLimit($image[0], $image[1], 1, $pixelLimit)
+            ) {
                 return null;
             }
-            $animated = $type === 'image/gif' && ImageHelper::is_animated_gif($output);
-            foreach (['width' => 0, 'height' => 1] as $dimension => $axis) {
-                $requested = (float) $recipe[$dimension];
-                // Leave zero-axis inference native. Animated GIFs pass dimensions directly to Imagick's integer API.
-                $expected = $animated ? (int) $requested : (int) round($requested);
-                if ($requested > 0 && $image[$axis] !== $expected) {
+            $dimensions = [$image[0], $image[1]];
+            $staticMatch = $dimensions === $expected;
+            if ($type === 'image/gif') {
+                $outputFrames = $this->gifFrames($output, $image[0], $image[1], $pixelLimit);
+                $staticMatch = $outputFrames === 1 && ($staticMatch || $dimensions === $frameOutput);
+                $animatedMatch = $animatedOutput !== null && $outputFrames === $frames
+                    && in_array($dimensions, $animatedOutput, true);
+                if (!$staticMatch && !$animatedMatch) {
                     return null;
                 }
+            } elseif (!$staticMatch) {
+                return null;
             }
             if ($proxy->storeUpload($target, $output, $sourceExpiresAt)) {
                 return $proxy->openUpload($target, $missing, $expiresAt);
@@ -563,11 +645,458 @@ final class Timber
             // Return a controlled image error, never original bytes or an exception's internal details.
         } finally {
             $reader->close();
+            if ($inputSnapshot !== null) {
+                TemporaryFile::remove($inputSnapshot);
+            }
             if ($output !== null) {
                 TemporaryFile::remove($output);
             }
         }
         return null;
+    }
+
+    /**
+     * Copy an opened source inode into one private, immutable-for-this-request editor input.
+     *
+     * @param MediaFile $reader    Newly opened source reader; its mutable pathname is never used.
+     * @param string    $extension Validated original source extension required by native image handling.
+     * @param integer   $byteLimit Current source-byte ceiling.
+     * @return string|null Complete request-owned snapshot path, or null on any short or unsafe copy.
+     */
+    private function sourceSnapshot(MediaFile $reader, string $extension, int $byteLimit): ?string
+    {
+        if ($reader->size < 1 || $reader->size > $byteLimit || !rewind($reader->stream)) {
+            return null;
+        }
+        $snapshot = TemporaryFile::create($extension);
+        if ($snapshot === null) {
+            return null;
+        }
+        $complete = false;
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Exact bounded copying requires an owned native stream.
+        $output = @fopen($snapshot, 'r+b');
+        try {
+            if (!is_resource($output)) {
+                return null;
+            }
+            $remaining = $reader->size;
+            while ($remaining > 0) {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Copy only the validated opened reader, never its pathname.
+                $chunk = fread($reader->stream, min($remaining, 8192));
+                if (!is_string($chunk) || $chunk === '') {
+                    return null;
+                }
+                $offset = 0;
+                $length = strlen($chunk);
+                while ($offset < $length) {
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Write only to the exclusively allocated private snapshot.
+                    $written = fwrite($output, substr($chunk, $offset));
+                    if (!is_int($written) || $written < 1) {
+                        return null;
+                    }
+                    $offset += $written;
+                }
+                $remaining -= $length;
+            }
+            $flushed = fflush($output);
+            $stat = $flushed ? fstat($output) : false;
+            $complete = is_array($stat)
+                && TemporaryFile::owns($snapshot) && ($stat['mode'] & 0170777) === 0100600
+                && $stat['nlink'] === 1 && $stat['size'] === $reader->size;
+        } finally {
+            if (is_resource($output)) {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the owned snapshot writer.
+                fclose($output);
+            }
+            if (!$complete) {
+                TemporaryFile::remove($snapshot);
+            }
+        }
+        if (!$complete) {
+            return null;
+        }
+        clearstatcache(true, $snapshot);
+        $pathStat = @lstat($snapshot);
+        if (
+            !is_array($pathStat) || ($pathStat['mode'] & 0170777) !== 0100600 || $pathStat['nlink'] !== 1
+            || $pathStat['size'] !== $reader->size || $pathStat['dev'] !== $stat['dev']
+            || $pathStat['ino'] !== $stat['ino']
+        ) {
+            TemporaryFile::remove($snapshot);
+            return null;
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Make the verified private snapshot immutable before native readers reopen it.
+        if (!@chmod($snapshot, 0400)) {
+            TemporaryFile::remove($snapshot);
+            return null;
+        }
+        clearstatcache(true, $snapshot);
+        $readOnlyStat = @lstat($snapshot);
+        if (
+            !is_array($readOnlyStat) || ($readOnlyStat['mode'] & 0170777) !== 0100400
+            || $readOnlyStat['nlink'] !== 1 || $readOnlyStat['size'] !== $reader->size
+            || $readOnlyStat['dev'] !== $stat['dev'] || $readOnlyStat['ino'] !== $stat['ino']
+            || !is_readable($snapshot)
+        ) {
+            TemporaryFile::remove($snapshot);
+            return null;
+        }
+        return $snapshot;
+    }
+
+    /**
+     * Resolve this generation attempt's aggregate canvas budget.
+     *
+     * The hard ceiling borrows Core's default big-image dimensions as a conservative plugin safety budget; it does
+     * not reproduce Core's upload-scaling behavior. The filter may disable generation or lower that ceiling only.
+     *
+     * @return integer|null Positive pixel budget, or null when local fallback generation is disabled.
+     */
+    private function pixelLimit(): ?int
+    {
+        $limit = apply_filters('ask_the_origin_timber_pixel_limit', self::DEFAULT_PIXEL_LIMIT);
+        return is_int($limit) && $limit > 0 && $limit <= self::DEFAULT_PIXEL_LIMIT ? $limit : null;
+    }
+
+    /**
+     * Reject an explicit two-axis request before retrieving its source when every applicable backend result is unsafe.
+     *
+     * @param array<string,mixed> $recipe    Validated resize instructions.
+     * @param string              $type      Validated source and target MIME type.
+     * @param integer             $limit     Current aggregate pixel budget.
+     * @return boolean Whether source-dependent validation may continue.
+     */
+    private function explicitOutputFits(array $recipe, string $type, int $limit): bool
+    {
+        $width = (float) $recipe['width'];
+        $height = (float) $recipe['height'];
+        if ($width == 0.0 || $height == 0.0) {
+            return true;
+        }
+        $staticWidth = $this->integerDimension($width, false);
+        $staticHeight = $this->integerDimension($height, false);
+        if (
+            $staticWidth !== null && $staticHeight !== null
+            && $this->fitsPixelLimit($staticWidth, $staticHeight, 1, $limit)
+        ) {
+            return true;
+        }
+        if ($type !== 'image/gif') {
+            return false;
+        }
+        // A GIF's frame count is intentionally learned from the bounded source, not by decoding it.
+        $animatedWidth = $this->integerDimension($width, true);
+        $animatedHeight = $this->integerDimension($height, true);
+        return $animatedWidth !== null && $animatedHeight !== null
+            && $this->fitsPixelLimit($animatedWidth, $animatedHeight, 1, $limit);
+    }
+
+    /**
+     * Derive the target dimensions passed by Timber to the static WordPress editor.
+     *
+     * @param array<string,mixed> $recipe       Validated resize instructions.
+     * @param integer             $sourceWidth  Editor raster width.
+     * @param integer             $sourceHeight Editor raster height.
+     * @return array{0:int,1:int}|null Effective positive width and height, or null when not representable.
+     */
+    private function outputDimensions(array $recipe, int $sourceWidth, int $sourceHeight): ?array
+    {
+        $width = (float) $recipe['width'];
+        $height = (float) $recipe['height'];
+        $ratio = $sourceWidth / $sourceHeight;
+        $crop = $recipe['crop'] ?? false;
+        if ($width == 0.0) {
+            $width = round($height * $ratio);
+            // Without crop, both Core editors substitute the uncropped source width for a zero target width.
+            if ($width == 0.0 && !$crop) {
+                $width = $sourceWidth;
+            }
+        } elseif ($height == 0.0) {
+            $height = round($width / $ratio);
+            if ($height == 0.0 && !$crop) {
+                $height = $sourceHeight;
+            }
+        }
+        $w = $this->integerDimension($width, false);
+        $h = $this->integerDimension($height, false);
+        return $w !== null && $h !== null ? [$w, $h] : null;
+    }
+
+    /**
+     * Predict Imagick's thumbnail dimensions after Timber's GIF crop, rather than applying static-editor rounding.
+     *
+     * @param array<string,mixed> $recipe Validated resize instructions.
+     * @param integer             $width  Editor raster width used in Timber's crop calculation.
+     * @param integer             $height Editor raster height used in Timber's crop calculation.
+     * @return array{0:int,1:int}|null Positive thumbnail dimensions, or null when not representable.
+     */
+    private function animatedDimensions(array $recipe, int $width, int $height): ?array
+    {
+        $rawWidth = (float) $recipe['width'];
+        $rawHeight = (float) $recipe['height'];
+        $w = $rawWidth > 0.0 ? $this->integerDimension($rawWidth, true) : 0;
+        $h = $rawHeight > 0.0 ? $this->integerDimension($rawHeight, true) : 0;
+        if ($w === null || $h === null || ($w === 0 && $h === 0)) {
+            return null;
+        }
+        if ($w > 0 && $h > 0) {
+            return [$w, $h];
+        }
+        if ($recipe['crop']) {
+            $ratio = $width / $height;
+            $cropWidth = $w === 0 ? round($rawHeight * $ratio) : $rawWidth;
+            $cropHeight = $h === 0 ? round($rawWidth / $ratio) : $rawHeight;
+            if ($cropWidth <= 0 || $cropHeight <= 0) {
+                return null;
+            }
+            $targetRatio = $cropWidth / $cropHeight;
+            // Timber 1 rounds the crop rectangle; Timber 2 lets Imagick truncate it. Both thumbnail from that crop.
+            $truncate = !str_starts_with((string) \Timber\Timber::$version, '1.');
+            if ($targetRatio > $ratio) {
+                $height = $this->integerDimension($width / $targetRatio, $truncate);
+            } else {
+                $width = $this->integerDimension($height * $targetRatio, $truncate);
+            }
+            if ($width === null || $height === null) {
+                return null;
+            }
+        }
+        $w = $w ?: $this->integerDimension(max(1.0, $h * ($width / $height)), false);
+        $h = $h ?: $this->integerDimension(max(1.0, $w * ($height / $width)), false);
+        return $w !== null && $h !== null ? [$w, $h] : null;
+    }
+
+    /**
+     * Normalize one positive execution-time axis with the selected backend's coercion.
+     *
+     * @param float   $value    Finite numeric recipe value or inferred axis.
+     * @param boolean $truncate Whether to model Imagick's integer parameter coercion instead of static round().
+     * @return integer|null Positive representable axis, or null.
+     */
+    private function integerDimension(float $value, bool $truncate): ?int
+    {
+        $normalized = $truncate ? floor($value) : round($value);
+        if (!is_finite($normalized) || $normalized < 1 || $normalized > self::DEFAULT_PIXEL_LIMIT) {
+            return null;
+        }
+        $integer = (int) $normalized;
+        return $integer > 0 ? $integer : null;
+    }
+
+    /**
+     * Apply an axis, canvas and frame aggregate budget without overflowing integer multiplication.
+     *
+     * @param integer $width  Positive raster canvas width.
+     * @param integer $height Positive raster canvas height.
+     * @param integer $frames Positive frame count.
+     * @param integer $limit  Positive aggregate pixel budget.
+     * @return boolean Whether all axes and aggregate pixels fit.
+     */
+    private function fitsPixelLimit(int $width, int $height, int $frames, int $limit): bool
+    {
+        if (
+            min($width, $height, $frames) < 1 || $width > $limit || $height > $limit || $frames > $limit
+            || $width > intdiv($limit, $height)
+        ) {
+            return false;
+        }
+        $area = $width * $height;
+        return $frames <= intdiv($limit, $area);
+    }
+
+    /**
+     * Structurally validate a bounded GIF and count every image descriptor without decoding or coalescing frames.
+     *
+     * @param string  $file           Private bounded GIF path.
+     * @param integer $expectedWidth  Width reported by WordPress's raster inspection.
+     * @param integer $expectedHeight Height reported by WordPress's raster inspection.
+     * @param integer $limit          Current aggregate pixel budget.
+     * @param array{0:int,1:int}|null $firstFrame Receives the first descriptor's raster dimensions.
+     * @return integer|null Positive frame count, or null for malformed, truncated or over-budget GIF data.
+     */
+    private function gifFrames(
+        string $file,
+        int $expectedWidth,
+        int $expectedHeight,
+        int $limit,
+        ?array &$firstFrame = null
+    ): ?int {
+        $firstFrame = null;
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming validation avoids decoding attacker-controlled GIF frames.
+        $handle = @fopen($file, 'rb');
+        if (!is_resource($handle)) {
+            return null;
+        }
+        try {
+            $header = $this->gifRead($handle, 6);
+            $screen = $this->gifRead($handle, 7);
+            if (!in_array($header, ['GIF87a', 'GIF89a'], true) || $screen === null) {
+                return null;
+            }
+            $width = unpack('vvalue', substr($screen, 0, 2))['value'];
+            $height = unpack('vvalue', substr($screen, 2, 2))['value'];
+            $packed = ord($screen[4]);
+            if (
+                $width !== $expectedWidth || $height !== $expectedHeight
+                || !$this->fitsPixelLimit($width, $height, 1, $limit)
+            ) {
+                return null;
+            }
+            if (($packed & 0x80) !== 0 && !$this->gifSkip($handle, 3 * (2 ** (($packed & 0x07) + 1)))) {
+                return null;
+            }
+            $frames = 0;
+            $steps = 0;
+            while (true) {
+                $marker = $this->gifRead($handle, 1);
+                if ($marker === null) {
+                    return null;
+                }
+                if ($marker === "\x3b") {
+                    // A complete GIF has one final trailer and no unparsed trailing bytes.
+                    return $frames > 0 && $this->gifRead($handle, 1) === null ? $frames : null;
+                }
+                if (!$this->gifStep($steps)) {
+                    return null;
+                }
+                if ($marker === "\x21") {
+                    $label = $this->gifRead($handle, 1);
+                    if ($label === null || !$this->gifExtension($handle, ord($label), $steps)) {
+                        return null;
+                    }
+                    continue;
+                }
+                if ($marker !== "\x2c") {
+                    return null;
+                }
+                $descriptor = $this->gifRead($handle, 9);
+                if ($descriptor === null) {
+                    return null;
+                }
+                $left = unpack('vvalue', substr($descriptor, 0, 2))['value'];
+                $top = unpack('vvalue', substr($descriptor, 2, 2))['value'];
+                $frameWidth = unpack('vvalue', substr($descriptor, 4, 2))['value'];
+                $frameHeight = unpack('vvalue', substr($descriptor, 6, 2))['value'];
+                $framePacked = ord($descriptor[8]);
+                if (
+                    $frameWidth < 1 || $frameHeight < 1 || $left > $width || $top > $height
+                    || $frameWidth > $width - $left || $frameHeight > $height - $top
+                ) {
+                    return null;
+                }
+                if (
+                    ($framePacked & 0x80) !== 0
+                    && !$this->gifSkip($handle, 3 * (2 ** (($framePacked & 0x07) + 1)))
+                ) {
+                    return null;
+                }
+                $minimumCodeSize = $this->gifRead($handle, 1);
+                if (
+                    $minimumCodeSize === null || ord($minimumCodeSize) < 2 || ord($minimumCodeSize) > 8
+                    || !$this->gifSubBlocks($handle, $steps)
+                ) {
+                    return null;
+                }
+                $firstFrame ??= [$frameWidth, $frameHeight];
+                ++$frames;
+                if (
+                    $frames > self::MAX_GIF_FRAMES
+                    || !$this->fitsPixelLimit($width, $height, $frames, $limit)
+                ) {
+                    return null;
+                }
+            }
+        } finally {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the private streaming parser handle.
+            fclose($handle);
+        }
+    }
+
+    /** Validate one known GIF extension and consume its complete block structure. */
+    private function gifExtension(mixed $handle, int $label, int &$steps): bool
+    {
+        $fixedLength = match ($label) {
+            0xf9 => 4,
+            0x01 => 12,
+            0xff => 11,
+            0xfe => 0,
+            default => -1,
+        };
+        if ($fixedLength < 0) {
+            return false;
+        }
+        if ($fixedLength > 0) {
+            $length = $this->gifRead($handle, 1);
+            if ($length === null || ord($length) !== $fixedLength || !$this->gifSkip($handle, $fixedLength)) {
+                return false;
+            }
+            if ($label === 0xf9) {
+                return $this->gifRead($handle, 1) === "\x00";
+            }
+        }
+        return $this->gifSubBlocks($handle, $steps);
+    }
+
+    /** Consume a GIF data-block chain through its zero-length terminator. */
+    private function gifSubBlocks(mixed $handle, int &$steps): bool
+    {
+        while (true) {
+            if (!$this->gifStep($steps)) {
+                return false;
+            }
+            $length = $this->gifRead($handle, 1);
+            if ($length === null) {
+                return false;
+            }
+            $length = ord($length);
+            if ($length === 0) {
+                return true;
+            }
+            if (!$this->gifSkip($handle, $length)) {
+                return false;
+            }
+        }
+    }
+
+    /** Consume one bounded parser operation. */
+    private function gifStep(int &$steps): bool
+    {
+        if ($steps >= self::MAX_GIF_STRUCTURE_STEPS) {
+            return false;
+        }
+        ++$steps;
+        return true;
+    }
+
+    /** Read exactly a small GIF structure field, returning null at EOF or on truncation. */
+    private function gifRead(mixed $handle, int $length): ?string
+    {
+        if ($length < 1) {
+            return null;
+        }
+        $data = '';
+        while (strlen($data) < $length) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Private bounded streaming parser requires exact binary reads.
+            $chunk = fread($handle, $length - strlen($data));
+            if (!is_string($chunk) || $chunk === '') {
+                return null;
+            }
+            $data .= $chunk;
+        }
+        return $data;
+    }
+
+    /** Skip an exact number of bytes from a private bounded GIF stream. */
+    private function gifSkip(mixed $handle, int $length): bool
+    {
+        while ($length > 0) {
+            $chunk = $this->gifRead($handle, min($length, 8192));
+            if ($chunk === null) {
+                return false;
+            }
+            $length -= strlen($chunk);
+        }
+        return true;
     }
 
     /**

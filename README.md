@@ -48,7 +48,11 @@ On Multisite, the status and toggle apply only to the current site, whether the 
 
 Existing destination files are used first, then fresh cached files, then media retrieved from the source. The plugin does not copy content, synchronize uploads or import Media Library records. Copy the site's content separately when preparing a local or staging site.
 
-The plugin supports [Timber](https://github.com/timber/timber) 1 and 2 resizing, including Twig's resize filter and [Flynt](https://github.com/flyntwp/flynt)'s normal `resizeDynamic` calls. Forced resizing, Retina generation from missing originals, SVG transformations, custom Resize subclasses, arbitrary transformation chains, and Flynt's separate on-demand generation mode are not supported. PHP readers that require a physical file in uploads may not work; general filesystem access and image editing are not covered.
+The plugin supports [Timber](https://github.com/timber/timber) 1 and 2 resizing, including Twig's resize filter and [Flynt](https://github.com/flyntwp/flynt)'s normal `resizeDynamic` calls. If neither a local nor a fresh cached derivative is available, the signed image request tries the exact remote derivative. Only a confirmed 404 allows local fallback generation. The generation budget does not apply to existing derivatives.
+
+Local fallback caps the source and output at 6,553,600 pixels each (`2560 * 2560`). For GIFs, the canvas size is multiplied by the frame count, and both input and output are limited to 2,560 frames and 10,240 structural parsing steps. The editor's output must also fit the current `wp_max_upload_size()` before it can be cached. That byte check runs after encoding, not while the editor writes.
+
+Forced resizing, Retina generation from missing originals, SVG transformations, custom Resize subclasses, arbitrary transformation chains, and Flynt's separate on-demand generation mode are not supported. PHP readers that require a physical file in uploads may not work; general filesystem access and image editing are not covered.
 
 See the [listing FAQ](readme.txt) for details of cache behavior, resizing, credentials and removal.
 
@@ -78,6 +82,12 @@ add_filter('ask_the_origin_options', static function (array $options): array {
 ```
 
 Load configuration on every request, including REST and media requests, rather than only during template rendering. Visit the site's admin after configuration changes to update Apache routing.
+
+The fallback-generation pixel budget can be lowered in code with the narrowly scoped filter below. Return an integer from `1` through `6_553_600`, return `0` to disable local fallback generation, or omit the filter to retain the 6,553,600-pixel ceiling. Larger integers and non-integer values fail closed; the filter cannot raise the ceiling. The value is resolved again for each generation attempt on the current site, so previously signed URLs are evaluated against current policy without changing their signature.
+
+```php
+add_filter('ask_the_origin_timber_pixel_limit', static fn(): int => 4_000_000);
+```
 
 ## Development
 
