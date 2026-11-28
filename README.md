@@ -10,7 +10,7 @@ Requires WordPress 7.0+ and PHP 8.3+. Composer is not required to run the plugin
 
 The source must use a different hostname and matching uploads paths relative to its site base. The plugin does not translate different single-site, Multisite or CDN upload layouts. Use HTTPS and trust the source.
 
-The private cache requires writable storage outside known web roots in WordPress's temporary directory, respecting `WP_TEMP_DIR`. Cached files are fresh for five minutes. There is no automatic cache cleanup or download-size limit; use this for images and modest-sized files rather than large video delivery.
+The private cache requires writable storage outside known web roots in WordPress's temporary directory, respecting `WP_TEMP_DIR`. Cached files are fresh for five minutes, with no automatic cleanup. Remote responses and reusable cached remote files are limited to the current value of WordPress's `wp_max_upload_size()`; use this for images and modest-sized files rather than large video delivery.
 
 PHP attachment readers and supported Timber resizing require `allow_url_fopen`; resizing also requires REST API access.
 

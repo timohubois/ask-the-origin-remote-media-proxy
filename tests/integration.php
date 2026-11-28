@@ -81,6 +81,220 @@ try {
     $body = $png;
     verifyAto(glob($root . '/uploads/*') === [], 'Retina characterization leaves fixture uploads empty');
     $calls = [];
+
+    $responseLimit = 64;
+    $limitFilter = static function ($uploadSize) use (&$responseLimit) {
+        return $responseLimit;
+    };
+    add_filter('upload_size_limit', $limitFilter, PHP_INT_MAX);
+    try {
+        $status = 200;
+        $body = str_repeat('x', $responseLimit);
+        $contentLength = (string) $responseLimit;
+        $reader = freshAto()->openUpload('limit-exact.png');
+        $exactCall = $calls[array_key_last($calls)];
+        verifyAto(
+            bytesAto($reader) === $body && $exactCall[3]['limit_response_size'] === $responseLimit + 1,
+            'exact-cap downloads are accepted with a one-byte overflow sentinel'
+        );
+        $boundsDirectory = dirname($exactCall[3]['filename']);
+
+        $contentLength = '';
+        $body = str_repeat('u', $responseLimit);
+        verifyAto(
+            bytesAto(freshAto()->openUpload('limit-unknown-exact.png')) === $body,
+            'an absent Content-Length accepts an exact-cap staged body'
+        );
+        $body = str_repeat('o', $responseLimit + 20);
+        verifyAto(
+            freshAto()->openUpload('limit-unknown-overflow.png') === null
+            && $stagedSizes['limit-unknown-overflow.png'] === $responseLimit + 1,
+            'an absent Content-Length is transport-limited and rejected on sentinel overflow'
+        );
+        $overflowCall = $calls[array_key_last($calls)];
+        verifyAto(
+            !file_exists($overflowCall[3]['filename']),
+            'unknown-length overflow removes its capped staging file'
+        );
+
+        $body = str_repeat('d', $responseLimit + 1);
+        $contentLength = (string) ($responseLimit + 1);
+        verifyAto(
+            freshAto()->openUpload('limit-declared-overflow.png') === null,
+            'a declared cap-plus-one response is rejected'
+        );
+        $body = str_repeat('s', $responseLimit);
+        $contentLength = (string) ($responseLimit - 1);
+        verifyAto(
+            freshAto()->openUpload('limit-dishonest-small.png') === null,
+            'a dishonest smaller Content-Length cannot validate a larger staged body'
+        );
+        $body = str_repeat('l', intdiv($responseLimit, 2));
+        $contentLength = (string) $responseLimit;
+        verifyAto(
+            freshAto()->openUpload('limit-dishonest-large.png') === null,
+            'a dishonest larger Content-Length cannot validate a smaller staged body'
+        );
+        $body = str_repeat('g', intdiv($responseLimit, 2));
+        foreach (['malformed' => '12x', 'overflow' => (string) PHP_INT_MAX . '0'] as $case => $header) {
+            $contentLength = $header;
+            verifyAto(
+                freshAto()->openUpload('limit-get-' . $case . '.png') === null
+                && $calls[array_key_last($calls)][0] === 'GET',
+                'GET rejects ' . $case . ' Content-Length metadata'
+            );
+        }
+
+        $body = str_repeat('h', $responseLimit);
+        $contentLength = '000' . $responseLimit;
+        verifyAto(
+            freshAto()->statUpload('limit-head-valid.png')['size'] === $responseLimit
+            && $calls[array_key_last($calls)][0] === 'HEAD',
+            'positive in-range HEAD metadata is normalized without changing accepted leading-zero behavior'
+        );
+        foreach (
+            [
+                'oversized' => (string) ($responseLimit + 1),
+                'zero' => '0',
+                'malformed' => '12x',
+                'overflow' => (string) PHP_INT_MAX . '0',
+                'absent' => '',
+            ] as $case => $header
+        ) {
+            $contentLength = $header;
+            verifyAto(
+                freshAto()->statUpload('limit-head-' . $case . '.png') === null
+                && $calls[array_key_last($calls)][0] === 'HEAD',
+                'HEAD rejects ' . $case . ' Content-Length metadata'
+            );
+        }
+
+        $status = 'partial-error';
+        $contentLength = '';
+        $body = str_repeat('p', $responseLimit);
+        verifyAto(
+            freshAto()->openUpload('limit-partial.png') === null,
+            'a transport failure after partial streaming is rejected'
+        );
+        $partialCall = $calls[array_key_last($calls)];
+        verifyAto(
+            !file_exists($partialCall[3]['filename']),
+            'a partially written staging file is removed after transport failure'
+        );
+
+        $status = 200;
+        $responseLimit = 128;
+        $body = str_repeat('c', 96);
+        $contentLength = (string) strlen($body);
+        $legacyProxy = freshAto();
+        $legacy = $legacyProxy->openUpload('limit-legacy.png');
+        verifyAto($legacy !== null, 'higher-cap fixture is cached before the policy is reduced');
+        $legacyPath = stream_get_meta_data($legacy->stream)['uri'];
+        $legacy->close();
+        $responseLimit = 64;
+        $before = count($calls);
+        verifyAto(
+            $legacyProxy->statUpload('limit-legacy.png') === null && count($calls) === $before,
+            'the shared backend does not reuse metadata that now exceeds the cap'
+        );
+        $status = 'error';
+        $before = count($calls);
+        verifyAto(
+            freshAto()->openUpload('limit-legacy.png') === null
+            && count($calls) === $before + 1
+            && is_file($legacyPath),
+            'a fresh pre-upgrade cache entry over the current cap is never served'
+        );
+
+        verifyAto(
+            $fixtureFilesystem->chmod($boundsDirectory, 0500),
+            'bounded-download cache directory becomes read-only'
+        );
+        clearstatcache();
+        try {
+            $status = 200;
+            $responseLimit = 128;
+            $body = str_repeat('r', 96);
+            $contentLength = '';
+            $snapshotProxy = freshAto();
+            $snapshot = $snapshotProxy->openUpload('limit-snapshot.png');
+            verifyAto($snapshot !== null, 'request-local fallback returns an in-range bounded download');
+            $snapshotCall = $calls[array_key_last($calls)];
+            $snapshotPath = stream_get_meta_data($snapshot->stream)['uri'];
+            verifyAto(
+                $snapshotCall[3]['limit_response_size'] === $responseLimit + 1
+                && str_ends_with($snapshotPath, '.tmp'),
+                'request-local fallback retains its bounded private staging file'
+            );
+            $snapshot->close();
+            $responseLimit = 64;
+            $before = count($calls);
+            verifyAto(
+                $snapshotProxy->openUpload('limit-snapshot.png') === null
+                && $snapshotProxy->statUpload('limit-snapshot.png') === null
+                && count($calls) === $before,
+                'the shared backend rejects an oversized request-local snapshot after a cap reduction'
+            );
+            TemporaryFile::remove($snapshotPath);
+
+            $body = str_repeat('q', $responseLimit + 20);
+            $contentLength = '';
+            verifyAto(
+                freshAto()->openUpload('limit-fallback-overflow.png') === null,
+                'unknown-length overflow is rejected when persistent staging is unavailable'
+            );
+            $fallbackOverflowCall = $calls[array_key_last($calls)];
+            verifyAto(
+                $fallbackOverflowCall[3]['limit_response_size'] === $responseLimit + 1
+                && !file_exists($fallbackOverflowCall[3]['filename']),
+                'request-local overflow is capped and its fallback staging file is removed'
+            );
+        } finally {
+            verifyAto(
+                $fixtureFilesystem->chmod($boundsDirectory, 0700),
+                'bounded-download cache directory permissions are restored'
+            );
+            clearstatcache();
+        }
+
+        $localBytes = str_repeat('n', $responseLimit + 1);
+        verifyAto(
+            $fixtureFilesystem->put_contents($root . '/uploads/limit-local.png', $localBytes, 0600),
+            'oversized local-precedence fixture is written'
+        );
+        $before = count($calls);
+        verifyAto(
+            bytesAto(freshAto()->openUpload('limit-local.png')) === $localBytes && count($calls) === $before,
+            'physical local uploads remain unaffected by the remote response cap'
+        );
+        verifyAto(
+            $fixtureFilesystem->delete($root . '/uploads/limit-local.png', false, 'f'),
+            'oversized local-precedence fixture is removed'
+        );
+
+        foreach ([0, PHP_INT_MAX, '64'] as $invalidLimit) {
+            $responseLimit = $invalidLimit;
+            $before = count($calls);
+            verifyAto(
+                freshAto()->openUpload('limit-invalid-' . $invalidLimit . '.png') === null
+                && count($calls) === $before,
+                'an invalid native upload cap is rejected before remote retrieval'
+            );
+        }
+        verifyAto(
+            glob($boundsDirectory . '/ask-the-origin-*.tmp') === [],
+            'all rejected bounded downloads leave no staging files behind'
+        );
+    } finally {
+        remove_filter('upload_size_limit', $limitFilter, PHP_INT_MAX);
+        $status = 200;
+        $body = $png;
+        $contentLength = null;
+        freshAto();
+    }
+    $calls = [];
+    $stagedSizes = [];
+
     $proxy = freshAto();
     $missing = false;
     $one = $proxy->openUpload('remote.png', $missing, $deadline);

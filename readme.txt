@@ -56,7 +56,7 @@ If you need the source site's pages, posts and Media Library entries, copy that 
 
 Files are cached in WordPress's temporary directory, which must be writable and outside the public web root. Use `WP_TEMP_DIR` to select a different directory if needed. Local files are used first, then cached files, then remote downloads.
 
-Cached files are fresh for five minutes. Expiration does not delete them, and there is no automatic cache cleanup. There is no download-size limit; large files can fill temporary storage. The plugin is intended for images and modest-sized files, not large video delivery.
+Cached files are fresh for five minutes. Expiration does not delete them, and there is no automatic cache cleanup. Remote responses and reusable cached remote files cannot exceed the current maximum upload size reported by WordPress. The plugin is intended for images and modest-sized files, not large video delivery.
 
 If the source is unavailable, local files and fresh cached files still work. Expired files are not served. Browser-cached media may remain visible briefly after disabling the proxy or changing its settings.
 
