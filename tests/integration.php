@@ -152,13 +152,15 @@ try {
             && $calls[array_key_last($calls)][0] === 'HEAD',
             'positive in-range HEAD metadata is normalized without changing accepted leading-zero behavior'
         );
-        foreach ([
-            'oversized' => (string) ($responseLimit + 1),
-            'zero' => '0',
-            'malformed' => '12x',
-            'overflow' => (string) PHP_INT_MAX . '0',
-            'absent' => '',
-        ] as $case => $header) {
+        foreach (
+            [
+                'oversized' => (string) ($responseLimit + 1),
+                'zero' => '0',
+                'malformed' => '12x',
+                'overflow' => (string) PHP_INT_MAX . '0',
+                'absent' => '',
+            ] as $case => $header
+        ) {
             $contentLength = $header;
             verifyAto(
                 freshAto()->statUpload('limit-head-' . $case . '.png') === null

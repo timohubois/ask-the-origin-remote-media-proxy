@@ -308,7 +308,8 @@ final class RemoteMediaProxy
      * @param array<string,string> $headers         Source request headers, including configured authentication.
      * @param string               $mimeType        Expected MIME type allowed by the current WordPress context.
      * @param boolean              $metadataOnly    Whether to send HEAD instead of downloading with GET.
-     * @param boolean              $missing         Receives whether the remote returned HTTP 404, never a transport error.
+     * @param boolean              $missing         Receives whether the remote returned HTTP 404,
+     *                                              never a transport error.
      * @param integer              $maxResponseSize Maximum accepted metadata or staged response size.
      * @return array{size:int,type:string,path?:string,expires?:int}|null Validated result, or null on failure.
      */
