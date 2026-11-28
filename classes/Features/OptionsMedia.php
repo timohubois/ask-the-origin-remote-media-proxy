@@ -23,9 +23,6 @@ final class OptionsMedia
     /** @var self|null Shared settings feature for this request. */
     private static ?OptionsMedia $instance = null;
 
-    /** @var array<string,mixed>|null Exact first-pass result eligible for Core's immediate add-option pass. */
-    private ?array $pendingPasswordAdd = null;
-
     /** Register native settings initialization for the shared settings feature. */
     private function __construct()
     {
@@ -194,20 +191,12 @@ final class OptionsMedia
      */
     public function sanitizeOptions(mixed $input): array
     {
-        // Eligibility is request-local and one-time: any sanitization consumes the preceding pass.
-        $pendingPasswordAdd = $this->pendingPasswordAdd;
-        $this->pendingPasswordAdd = null;
-        $missing = new \stdClass();
-        $storedOptions = get_option(self::OPTION_NAME, $missing);
-        $optionMissing = $storedOptions === $missing;
-        $previousOptions = is_array($storedOptions) ? $storedOptions : [];
         $input = is_array($input) ? $input : [];
+        $previousOptions = get_option(self::OPTION_NAME, []);
+        $previousOptions = is_array($previousOptions) ? $previousOptions : [];
         foreach (self::CONFIG_CONSTANTS as $name => $constant) {
             if (defined($constant)) {
                 unset($input[$name]); // Ignore locked fields even in a crafted form submission.
-                if ($name === 'password') {
-                    unset($input['remove_password']);
-                }
             }
         }
         $url = isset($input['url']) && is_string($input['url']) ? trim($input['url']) : '';
@@ -241,26 +230,8 @@ final class OptionsMedia
             );
             return $previousOptions;
         }
-        $options = $previousOptions;
-        $options['enabled'] = in_array($input['enabled'] ?? false, [true, 1, '1'], true);
-        $options['url'] = rtrim($url, '/');
-        $options['username'] = $username;
         try {
-            $generatedPassword = $this->applyPasswordChange(
-                $options,
-                $input,
-                $optionMissing ? $pendingPasswordAdd : null
-            );
-        } catch (\InvalidArgumentException) {
-            add_settings_error(
-                self::OPTION_NAME,
-                'ask_the_origin_password_change',
-                __(
-                    'The password change was invalid. Plugin settings were not changed.',
-                    'ask-the-origin-remote-media-proxy'
-                )
-            );
-            return $previousOptions;
+            $password = $this->sanitizePassword($input, $previousOptions['password'] ?? null);
         } catch (\Throwable) {
             add_settings_error(
                 self::OPTION_NAME,
@@ -272,72 +243,53 @@ final class OptionsMedia
             );
             return $previousOptions;
         }
+        $options = [
+            'enabled' => in_array($input['enabled'] ?? false, [true, 1, '1'], true),
+            'url' => rtrim($url, '/'),
+            'username' => $username,
+            'password' => $password,
+        ];
         foreach (self::CONFIG_CONSTANTS as $name => $constant) {
             if (defined($constant)) {
-                if (array_key_exists($name, $previousOptions)) {
-                    $options[$name] = $previousOptions[$name];
-                } else {
+                if (!array_key_exists($name, $previousOptions)) {
                     unset($options[$name]);
+                } elseif ($name !== 'password') {
+                    $options[$name] = $previousOptions[$name];
                 }
             }
-        }
-        if ($optionMissing && $generatedPassword) {
-            $this->pendingPasswordAdd = $options;
         }
         return $options;
     }
 
     /**
-     * Preserve, remove or replace the saved password without disclosing the previous value.
+     * Preserve, remove or encrypt the saved password according to submitted and locked state.
      *
-     * @param array<string,mixed>      $options            Persistable options initialized from raw prior storage.
-     * @param array<string,mixed>      $input              Submitted fields after locked values were removed.
-     * @param array<string,mixed>|null $pendingPasswordAdd Exact preceding result allowed for a missing option.
-     * @return boolean Whether this pass generated a new envelope eligible for Core's add-option pass.
-     * @throws \InvalidArgumentException If password controls conflict or have unsupported types.
+     * @param array<string,mixed> $input    Submitted fields after constant-controlled values were removed.
+     * @param mixed               $previous Previously stored password envelope or absent value.
+     * @return mixed Preserved storage, a new ciphertext envelope, or null to remove the credential.
+     * @throws \InvalidArgumentException If a submitted password has an unsupported type.
      * @throws \RuntimeException If password encryption is unavailable.
      * @throws \Random\RandomException If secure nonce generation fails.
      * @throws \SodiumException If password encryption fails.
      */
-    private function applyPasswordChange(array &$options, array $input, ?array $pendingPasswordAdd): bool
+    private function sanitizePassword(array $input, mixed $previous): mixed
     {
-        if (defined('ASK_THE_ORIGIN_PASSWORD')) {
-            return false;
-        }
-        $remove = false;
-        if (array_key_exists('remove_password', $input)) {
-            if ($input['remove_password'] !== '1') {
-                throw new \InvalidArgumentException('Invalid remove-password control.');
+        if (!defined('ASK_THE_ORIGIN_PASSWORD') && array_key_exists('password', $input)) {
+            $password = $input['password'];
+            if ($password === '' || $password === null) {
+                return null;
             }
-            $remove = true;
-        }
-        if (!array_key_exists('password', $input)) {
-            if ($remove) {
-                unset($options['password']);
+            if (is_array($password) && PasswordEncryption::decrypt($password) !== null) {
+                // Core may sanitize an already encrypted result again when adding the option.
+                return ['version' => 1, 'ciphertext' => $password['ciphertext']];
             }
-            return false;
-        }
-        $password = $input['password'];
-        if (is_array($password)) {
-            if ($pendingPasswordAdd === null || $input !== $pendingPasswordAdd) {
-                throw new \InvalidArgumentException('Invalid password envelope input.');
+            if (!is_string($password)) {
+                throw new \InvalidArgumentException('Invalid password input.');
             }
-            $options['password'] = $password;
-            return false;
+            return $password === PasswordEncryption::decrypt($previous)
+                ? $previous : PasswordEncryption::encrypt($password);
         }
-        if (!is_string($password)) {
-            throw new \InvalidArgumentException('Invalid password input.');
-        }
-        if ($password !== '' && $remove) {
-            throw new \InvalidArgumentException('Conflicting password controls.');
-        }
-        if ($remove) {
-            unset($options['password']);
-        } elseif ($password !== '') {
-            $options['password'] = PasswordEncryption::encrypt($password);
-            return true;
-        }
-        return false;
+        return $previous;
     }
 
     /**
@@ -377,7 +329,7 @@ final class OptionsMedia
     }
 
     /**
-     * Render an escaped field without placing saved or code-supplied passwords in HTML.
+     * Render an escaped field while protecting code-controlled password values from disclosure.
      *
      * @param array{name:string,type:string,placeholder?:string,label?:string,label_for?:string} $field Field data.
      * @return void
@@ -385,17 +337,15 @@ final class OptionsMedia
     public function renderField(array $field): void
     {
         $name = $field['name'];
-        $options = $name === 'password' ? [] : $this->getOptions();
+        $options = $this->getOptions();
         $constant = self::CONFIG_CONSTANTS[$name];
         $locked = defined($constant);
-        $value = $name === 'password' ? '' : (is_string($options[$name] ?? null) ? $options[$name] : '');
-        $storedOptions = $name === 'password' ? get_option(self::OPTION_NAME, []) : [];
-        $storedOptions = is_array($storedOptions) ? $storedOptions : [];
-        $storedPassword = $storedOptions['password'] ?? null;
-        $hasSavedPassword = array_key_exists('password', $storedOptions)
-            && $storedPassword !== null && $storedPassword !== '';
-        $unreadablePassword = $hasSavedPassword && PasswordEncryption::decrypt($storedPassword) === null;
-        $passwordState = $unreadablePassword ? 'unreadable' : ($hasSavedPassword ? 'saved' : 'absent');
+        $value = is_string($options[$name] ?? null) ? $options[$name] : '';
+        if ($name === 'password') {
+            $stored = get_option(self::OPTION_NAME, []);
+            $savedPassword = is_array($stored) ? ($stored['password'] ?? null) : null;
+            $value = $locked ? '' : PasswordEncryption::decrypt($savedPassword);
+        }
         ?>
         <?php if ($name === 'enabled') : ?>
             <label for="ask_the_origin_enabled">
@@ -421,46 +371,6 @@ final class OptionsMedia
                 <?php disabled($locked); ?>
             >
         <?php endif; ?>
-        <?php if ($name === 'password' && !$locked) : ?>
-            <p
-                class="description ask-the-origin-password-state"
-                data-password-state="<?php echo esc_attr($passwordState); ?>"
-            >
-                <?php if ($unreadablePassword) : ?>
-                    <?php
-                    esc_html_e(
-                        'The saved password is unreadable. Leave it blank to keep it, or enter a replacement.',
-                        'ask-the-origin-remote-media-proxy'
-                    );
-                    ?>
-                <?php elseif ($hasSavedPassword) : ?>
-                    <?php
-                    esc_html_e(
-                        'A password is saved. Leave it blank to keep it, or enter a replacement.',
-                        'ask-the-origin-remote-media-proxy'
-                    );
-                    ?>
-                <?php else : ?>
-                    <?php
-                    esc_html_e(
-                        'No password is saved. Enter a password to save one.',
-                        'ask-the-origin-remote-media-proxy'
-                    );
-                    ?>
-                <?php endif; ?>
-            </p>
-            <?php if ($hasSavedPassword) : ?>
-                <label for="ask_the_origin_remove_password">
-                    <input
-                        type="checkbox"
-                        id="ask_the_origin_remove_password"
-                        name="ask_the_origin[remove_password]"
-                        value="1"
-                    >
-                    <?php esc_html_e('Remove saved password', 'ask-the-origin-remote-media-proxy'); ?>
-                </label>
-            <?php endif; ?>
-        <?php endif; ?>
         <?php if ($locked) : ?>
             <p class="description">
                 <?php
@@ -468,6 +378,16 @@ final class OptionsMedia
                     /* translators: %s: Configuration constant name. */
                     esc_html__('Configured by %s.', 'ask-the-origin-remote-media-proxy'),
                     esc_html($constant)
+                );
+                ?>
+            </p>
+        <?php endif; ?>
+        <?php if ($name === 'password' && $value === null) : ?>
+            <p class="description">
+                <?php
+                esc_html_e(
+                    'The saved password cannot be read. Re-enter it; saving an empty field removes it.',
+                    'ask-the-origin-remote-media-proxy'
                 );
                 ?>
             </p>
