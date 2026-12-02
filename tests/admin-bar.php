@@ -55,10 +55,11 @@ if (($args[0] ?? '') === 'request') {
             exit;
         };
     }, PHP_INT_MAX);
+    // Capture the validated destination before WP-CLI cancels redirects at the default priority.
     add_filter('wp_redirect', static function ($location, $response) use (&$report) {
         $report = ['response' => $response, 'location' => $location];
         return $location;
-    }, PHP_INT_MAX, 2);
+    }, 9, 2);
     // Register the same Settings API sanitizer as admin-post.php without running unrelated admin initialization.
     OptionsMedia::getInstance()->addSettings();
     do_action('admin_post_ask_the_origin_toggle');
