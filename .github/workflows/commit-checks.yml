@@ -24,10 +24,15 @@ jobs:
         with:
           php-version: '8.3'
           tools: composer:v2
+      - name: Locate Composer package cache
+        id: composer-cache
+        run: |
+          cache_dir=$(composer config cache-files-dir)
+          printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
         with:
-          path: vendor
-          key: ${{ runner.os }}-php-8.3-composer-${{ hashFiles('composer.lock') }}
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-files-lint-${{ hashFiles('composer.lock') }}
       - name: Validate Composer files
         run: composer validate --strict
       - run: composer install --no-interaction --prefer-dist
@@ -59,6 +64,16 @@ jobs:
           php-version: '8.3'
           extensions: gd, imagick, mysqli
           tools: composer:v2
+      - name: Locate Composer package cache
+        id: composer-cache
+        run: |
+          cache_dir=$(composer config cache-files-dir)
+          printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-files-timber-${{ matrix.timber }}-${{ github.sha }}
+          restore-keys: ${{ runner.os }}-composer-files-timber-${{ matrix.timber }}-
       - name: Install WP-CLI
         run: |
           bin_dir="$RUNNER_TEMP/wp-cli"
