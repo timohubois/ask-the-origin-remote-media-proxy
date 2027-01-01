@@ -56,4 +56,4 @@ This suite creates and deletes a temporary site and writes plugin-owned routing 
 
 ## CI dependencies
 
-The disposable Timber 1 job allows legacy Twig security advisories; the audit still reports them. This exception does not apply to Timber 2 or the plugin's dependencies. Test fixtures and dependencies are not shipped with the plugin.
+The disposable Timber 1 job allows legacy Twig advisories and `PKSA-qswn-sz4p-p6yt`, which has no patched Timber 1 release. The audit still reports these advisories and fails on any others. These exceptions do not apply to Timber 2 or the plugin's dependencies. Test fixtures and dependencies are not shipped with the plugin.
