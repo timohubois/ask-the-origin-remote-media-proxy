@@ -94,14 +94,16 @@ jobs:
             composer config --working-dir="$RUNNER_TEMP/timber" allow-plugins.composer/installers false
             composer config --working-dir="$RUNNER_TEMP/timber" --json policy.advisories.ignore \
               '{"twig/twig":{"constraint":"^1.0 || ^2.0","reason":"Legacy Timber 1 compatibility fixture only; never shipped with the plugin."}}'
+            composer config --working-dir="$RUNNER_TEMP/timber" --json policy.advisories.ignore-id \
+              '{"PKSA-qswn-sz4p-p6yt":"No patched Timber 1 release; allowed only in this disposable compatibility fixture."}'
           fi
           composer require --working-dir="$RUNNER_TEMP/timber" "timber/timber:$TIMBER_CONSTRAINT" --no-interaction --prefer-dist
           composer show --working-dir="$RUNNER_TEMP/timber" timber/timber
       - name: Report legacy dependency advisories
         if: matrix.timber == '^1.0'
         run: |
-          echo '::warning::Timber 1 requires vulnerable legacy Twig. The exception is confined to this disposable test job.'
-          # Ignored Twig advisories remain visible; other security advisories still fail.
+          echo '::warning::This disposable test job allows known advisories affecting Timber 1 and legacy Twig.'
+          # Ignored advisories remain visible; other security advisories still fail.
           # Abandoned legacy packages are reported, not treated as security-test failures.
           composer audit --working-dir="$RUNNER_TEMP/timber" --format=plain --abandoned=report
       - name: Install disposable WordPress
